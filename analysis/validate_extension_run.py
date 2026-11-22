@@ -71,7 +71,11 @@ def audit_membership_changes(records: list[dict]):
     for record in records:
         before = {_process_identity(p): p for p in record["processes"]}
         process_info.update(before)
+        late = {_process_identity(p): p for p in record.get("added", [])}
+        process_info.update(late)
         post = {tuple(pair) for pair in record.get("post_identities", before)}
+        if not late.keys() <= post:
+            raise ValueError("post-sample addition is inconsistent with the saved process inventory")
         added = (before.keys() | post) - previous
         removed = (previous | before.keys()) - post
         departed = {_process_identity(p): p for p in record.get("departed", [])}

@@ -44,7 +44,9 @@ false-failure paths remain and were sent back before the soak is repeated:
 (a) a non-core process born during the sampling pass marks the tick incomplete,
 which fails the soak's 100% criterion for a harmless event; (b) the run-wide
 `pid_create_times` latch aborts a run when the kernel legitimately recycles the
-PID of a transient that exited cleanly. Not yet pushed to origin.
+PID of a transient that exited cleanly. Both closed in 059eaf6 (pushed; 666
+tests pass), which also removes the same run-wide PID map from the validator.
+Reviewed: GO to repeat the soak on both systems with 059eaf6.
 
 ---
 

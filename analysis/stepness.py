@@ -90,7 +90,6 @@ from aging_io import (
     load_manifest,
     load_proc,
     resolve_warmup,
-    truthy_series,
 )
 
 
@@ -294,7 +293,7 @@ def analyze_run(run_dir, warmup_s, n_bootstrap, seed):
         warn(f"{basename}: no proc_monitor CSV matching known engine labels; skipping")
         return None
     df = load_proc(run_path, label, columns=["rss_bytes", "vms_bytes", "pid",
-                                           "pid_identities", "membership_changed"])
+                                           "pid_identities"])
     if df is None or df.empty:
         warn(f"{basename}: empty or unreadable proc CSVs; skipping")
         return None
@@ -322,9 +321,10 @@ def analyze_run(run_dir, warmup_s, n_bootstrap, seed):
     if "pid_identities" in df.columns:
         keys = df["pid_identities"].fillna("").astype(str).map(
             lambda value: ";".join(sorted(value.split(";"))))
+        # Mask only where the SAMPLED identity set changes. membership_changed
+        # also flags a process first seen after the pass, which contributes no
+        # bytes to that tick; masking it would hide a real allocator step.
         pid_changes = keys.ne(keys.shift()) | keys.eq("") | keys.shift().eq("")
-        if "membership_changed" in df:
-            pid_changes |= truthy_series(df["membership_changed"])
         warn(f"{basename}: segmenting differences by sampled process identities")
     elif "pid" in df.columns:
         pid_changes = df["pid"].ne(df["pid"].shift())

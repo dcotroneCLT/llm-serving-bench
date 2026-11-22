@@ -196,6 +196,25 @@ class ContainerSampler:
                                                        "first_seen_ts": ts})
             record.update(cmdline=cmd, role=roles[pid], last_seen_ts=ts)
 
+    def _bind_late_gpu_evidence(self, after: list[dict]) -> None:
+        # A process born during the pass can open a GPU context after the first
+        # query. Query again before any newcomer is classified as non-core, and
+        # bind each GPU PID to the identity the post-sample inventory saw.
+        post_gpu = gpu_compute_pids(self.devices)
+        post_pids = {p["pid"] for p in after}
+        for entry in after:
+            if entry["pid"] not in post_gpu:
+                continue
+            self.core.add(_identity(entry))  # A later exit latches as core loss.
+            try:
+                if psutil.Process(entry["pid"]).create_time() != entry["create_time"]:
+                    raise ValueError(f"GPU PID {entry['pid']} changed identity after the "
+                                     "post-sample inventory")
+            except psutil.NoSuchProcess:
+                pass  # Already gone; the core-loss check covers it.
+        if not post_gpu <= post_pids:
+            raise ValueError(f"GPU PIDs outside scope after sampling: {sorted(post_gpu - post_pids)}")
+
     def tick(self, ts: float) -> tuple[list[dict], dict[str, dict]]:
         # Watchdog can abandon a timed-out call. Never let its replacement race
         # the original thread's membership/identity state.
@@ -245,6 +264,8 @@ class ContainerSampler:
                     raise ValueError(f"PID {pid}: USS/RSS/VMS/PSS unavailable")
                 sampled[pid] = values
             after = self.inventory()
+            if {_identity(p) for p in after} - {_identity(p) for p in before}:
+                self._bind_late_gpu_evidence(after)
         except (OSError, psutil.Error, ValueError, subprocess.SubprocessError) as exc:
             error = str(exc)
 
@@ -252,8 +273,10 @@ class ContainerSampler:
             identities = {_identity(p) for p in before}
             post_identities = {_identity(p) for p in after} if after is not None else identities
             added_during_sample = post_identities - identities
+            post_roles = roles
             if after is not None:
-                self._observe(after, self.partition(after) if added_during_sample else roles, ts)
+                post_roles = self.partition(after) if added_during_sample else roles
+                self._observe(after, post_roles, ts)
             post_identities = post_identities - vanished
             lost = set(self.active) - post_identities
             core_lost = lost & self.core
@@ -274,6 +297,10 @@ class ContainerSampler:
                             "processes": [{k: v for k, v in p.items() if k != "proc"} |
                                           {"role": roles[p["pid"]]} for p in before],
                             "post_identities": sorted(post_identities), "departed": departed,
+                            # Post-sample newcomers: not in this tick's sums.
+                            "added": [{k: v for k, v in p.items() if k != "proc"} |
+                                      {"role": post_roles[p["pid"]]} for p in after or []
+                                      if _identity(p) in added_during_sample],
                         }) + "\n")
                     audit.chmod(0o644)
                     self.previous_layout = layout

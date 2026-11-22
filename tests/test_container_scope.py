@@ -62,13 +62,16 @@ class ScopeFixture(unittest.TestCase):
         self.entries = inventory()
         self.pmap = {p["pid"]: p["proc"] for p in self.entries}
 
-    def sample(self, entries=None, after=None, model=None, ts=100.0):
+    def sample(self, entries=None, after=None, model=None, ts=100.0, post_model=None):
         entries = self.entries if entries is None else entries
         after = entries if after is None else after
         all_entries = entries + after
         pmap = {p["pid"]: p["proc"] for p in all_entries}
+        model = {20} if model is None else model
+        # The second GPU query runs only when the post-sample inventory adds a process.
+        gpu = [model, model if post_model is None else post_model]
         with mock.patch.object(self.sampler, "inventory", side_effect=[entries, after]), \
-             mock.patch.object(cs, "gpu_compute_pids", return_value={20} if model is None else model), \
+             mock.patch.object(cs, "gpu_compute_pids", side_effect=gpu), \
              mock.patch.object(cs.psutil, "Process", side_effect=lambda pid: pmap[pid]):
             rows, groups = self.sampler.tick(ts)
         return rows, groups["engine"]

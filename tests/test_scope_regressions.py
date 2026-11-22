@@ -168,6 +168,8 @@ class TransientSampling(ScopeFixture):
         self.assertEqual(agg["scope_pids"], "10;20;21;30")
         self.assertEqual((agg["uss_bytes"], rows[1]["uss_bytes"]), (1420, 1300))
         self.assertIn([31, 31.0], self.audit()[1]["post_identities"])
+        self.assertEqual(self.audit()[1]["added"], [{
+            "pid": 31, "ppid": 20, "cmdline": PTXAS, "create_time": 31.0, "role": "engine"}])
         rows, agg = results[2]
         self.assertEqual(agg["scope_pids"], "10;20;21;30;31")
         self.assertEqual(rows[1]["uss_bytes"], 300_001_300)
@@ -178,6 +180,8 @@ class TransientSampling(ScopeFixture):
         self.assertTrue(ok, messages)
         self.assertEqual((report["ticks"], report["incomplete_ticks"],
                           report["identity_loss_events"]), (4, 0, 0))
+        self.assertTrue(any(f"+ 31@31.0 role=engine cmd={PTXAS[:80]}" in m for m in messages),
+                        messages)
         ok, messages = validator.check_container_scope(self.rd, spec())
         self.assertTrue(ok, messages)
 
@@ -187,6 +191,29 @@ class TransientSampling(ScopeFixture):
         self.assertEqual(agg["n_components_complete"], 0)
         self.assertIn("membership changed during sampling", agg["scope_error"])
         self.assertEqual(self.sampler.lost_identity_error, "")
+
+    def test_gpu_context_opened_after_the_query_makes_the_newcomer_core(self):
+        worker = process(31, 20, "python worker")
+        _, agg = self.sample(after=self.entries + [worker], post_model={20, 31})
+        self.assertEqual(agg["n_components_complete"], 0)
+        self.assertIn("membership changed during sampling", agg["scope_error"])
+        self.assertIn((31, 31.0), self.sampler.core)
+        _, agg = self.sample(ts=105)  # The worker exited before the next tick.
+        self.assertIn("lost/replaced", self.sampler.lost_identity_error)
+        self.assertIn("(31; 31.0)", agg["scope_error"])
+        self.assertEqual(self.departures(), [])
+
+    def test_gpu_pid_that_changed_identity_after_inventory_fails_the_tick(self):
+        worker = process(31, 20, "python worker")
+        recycled = process(31, 20, "python other", ctime=77.0)
+        pmap = {p["pid"]: p["proc"] for p in self.entries} | {31: recycled["proc"]}
+        with mock.patch.object(self.sampler, "inventory",
+                               side_effect=[self.entries, self.entries + [worker]]), \
+             mock.patch("container_scope.gpu_compute_pids", side_effect=[{20}, {20, 31}]), \
+             mock.patch("container_scope.psutil.Process", side_effect=lambda pid: pmap[pid]):
+            _, groups = self.sampler.tick(100.0)
+        self.assertIn("GPU PID 31 changed identity", groups["engine"]["scope_error"])
+        self.assertIn((31, 31.0), self.sampler.core)
 
     def test_noncore_pid_reuse_after_exit_is_a_new_identity(self):
         without = [p for p in self.entries if p["pid"] != 21]
@@ -566,6 +593,25 @@ class MembershipAnalysis(WholeRunFixture):
                                     capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(run.name, result.stdout)
+
+    def test_inventory_only_change_does_not_mask_allocator_step(self):
+        duration = 3600
+        self.manifest.update(duration_s=duration, warmup_discard_s=0,
+                             ended_at_unix=self.start + duration, duration_seconds_actual=duration)
+        self.write_manifest()
+        self.aggregates = [dict(self.aggregates[0], ts_unix=self.start + t)
+                           for t in range(0, duration, 5)]
+        for row in self.aggregates[360:]:
+            row["rss_bytes"] += 5_000_000
+        self.write_aggregate()
+        unflagged = stepness.analyze_run(self.rd, warmup_s=0, n_bootstrap=1, seed=1)
+        self.assertGreater(unflagged["steps_per_h_1mb"], 0)
+        # A process first seen after the pass flags the tick but adds no bytes.
+        self.aggregates[360]["membership_changed"] = True
+        self.write_aggregate()
+        flagged = stepness.analyze_run(self.rd, warmup_s=0, n_bootstrap=1, seed=1)
+        self.assertEqual(flagged["steps_per_h_1mb"], unflagged["steps_per_h_1mb"])
+        self.assertEqual(flagged["n_samples"], unflagged["n_samples"])
 
     def test_birth_is_not_reported_as_allocator_step(self):
         extra = process(40, 10, "python helper", uss=5_000_000)

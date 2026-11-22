@@ -77,7 +77,11 @@ A core birth during a sample (engine or orchestration pattern, or a GPU compute
 PID) invalidates that tick. A non-core birth during a sample leaves the tick
 complete: the newcomer is recorded in the audit and flagged as a membership
 change, is not in that tick's totals and is sampled from the next tick.
-Non-core processes, including resource
+Whenever the post-sample inventory adds a process, the GPU compute PIDs are
+queried again and bound to the identities in that inventory. A newcomer that
+opened a GPU context after the first query is therefore core: the tick fails and
+its later exit latches. A GPU PID that names a different identity after the
+inventory also fails the tick. Non-core processes, including resource
 trackers and short-lived compiler children such as `ptxas`, contribute to
 their role and the total while sampled. Their exits are expected. A non-core
 process that vanishes during a tick is excluded from that tick's membership and
@@ -90,6 +94,9 @@ Additional evidence:
   creation times, role assignment and GPU PIDs. The `departed` list records
   non-core exits with PID, creation time, cmdline, role and first/last observed
   tick timestamps. A process seen on one tick has a zero-second observed span.
+  The `added` list records processes first seen in the post-sample inventory
+  with PID, parent PID, creation time, cmdline and role; they are not in that
+  tick's totals.
 - Aggregate CSV: sampled identities, scoped/model PIDs, completeness flags,
   membership changes and error reason. Invalid totals are blank and
   `process_alive=False`, so existing analysis excludes them. The additive
@@ -111,8 +118,10 @@ post-warmup bins, but never requires a significant aging trend: stationary data
 are valid. Prefix-repeat expectations come from saved client configuration or
 manifest (CLI override is explicit), including zero and center-point targets.
 
-Stepness masks first differences across process births and exits, including
-both boundaries of a one-tick process. In a 5-minute bin with a stationary
+Stepness masks first differences where the sampled identity set changes,
+including both boundaries of a one-tick process. `membership_changed` alone
+does not mask a difference: a process first seen after the pass adds no bytes
+to that tick, and masking it would hide a real allocator step. In a 5-minute bin with a stationary
 baseline at 5-second cadence, a one-tick 300 MB increase leaves the USS median
 unchanged. With a variable baseline a single sample can move the median by one
 order-statistic rank, and sparse bins have less protection. Batch
