@@ -126,7 +126,7 @@ def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
             by_label[comp["label"]] = indexed
         seen_ts, previous_identities, role_history = set(), set(), {}
         previous_ts = -math.inf
-        gpu_identities, pid_create_times = set(), {}
+        gpu_identities = set()
         for agg in complete:
             ts = agg["ts_unix"]
             if ts in seen_ts:
@@ -171,9 +171,9 @@ def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
             current_identities = {(int(pid), float(ct)) for pid, ct in identities.items()}
             gpu_identities.update(key for key in current_identities if key[0] in gpu_pids)
             for pid, ctime in current_identities:
+                # Identity is (PID, create time). A reused PID number is a new
+                # identity; its predecessor must have departed with evidence below.
                 key = (pid, ctime)
-                if pid_create_times.setdefault(pid, ctime) != ctime:
-                    raise ValueError(f"accepted memory series spans PID {pid} reuse at {ts}")
                 if key in role_history and role_history[key] != roles[pid]:
                     raise ValueError(f"process identity changed semantic role at {ts}")
                 role_history[key] = roles[pid]

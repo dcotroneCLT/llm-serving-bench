@@ -60,16 +60,24 @@ is a failure. `model_scope_complete` requires coverage and an identified engine.
 
 Core identities are keyed by PID and creation time. PID1, processes matching
 the configured engine or orchestration pattern, and any process ever observed
-with a GPU context are core for the rest of the run. A core exit or observed
-PID reuse is latched as incomplete for the rest of the run. The production
+with a GPU context are core for the rest of the run. A core exit is latched as
+incomplete for the rest of the run. A core identity whose PID reappears with a
+different creation time has exited, so it latches too. A PID number reused by a
+non-core process after the earlier identity has left is a new identity, not a
+latch; both identities appear in the audit. Within one tick, a creation-time
+mismatch between inventory and memory read is an error for a core identity;
+for a non-core identity it counts as a vanished process. The production
 launcher's consecutive-health-failure policy aborts the run and preserves its
 evidence. Managed and attached runs use
 the same completeness/freshness policy, including a final evidence check after
 monitor flush. Monitor stalls and missing model coverage fail that check. Calibration sweeps,
 which do not start the memory monitors, retain container-liveness checks.
 
-Births during a sample invalidate that tick. A new process present at the start
-of the next tick can be sampled. Non-core processes, including resource
+A core birth during a sample (engine or orchestration pattern, or a GPU compute
+PID) invalidates that tick. A non-core birth during a sample leaves the tick
+complete: the newcomer is recorded in the audit and flagged as a membership
+change, is not in that tick's totals and is sampled from the next tick.
+Non-core processes, including resource
 trackers and short-lived compiler children such as `ptxas`, contribute to
 their role and the total while sampled. Their exits are expected. A non-core
 process that vanishes during a tick is excluded from that tick's membership and

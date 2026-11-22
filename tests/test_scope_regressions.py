@@ -127,19 +127,112 @@ class TransientSampling(ScopeFixture):
         self.assertIn("lost/replaced", agg["scope_error"])
         self.assertEqual(self.audit()[-1]["departed"], [])
 
-    def test_reused_transient_pid_latches_and_keeps_distinct_identities(self):
-        self.sample()
-        new = [p if p["pid"] != 21 else process(21, 10, "python different", ctime=99.0)
-               for p in self.entries]
-        _, agg = self.sample(new, ts=105)
-        self.assertIn("PID 21 reused", self.sampler.lost_identity_error)
+    def run_ticks(self, schedule):
+        """Sample (entries, after) pairs at 5 s cadence and write a finished run."""
+        results, ticks, by_label = [], [], {}
+        for i, (entries, after) in enumerate(schedule):
+            ts = 100.0 + 5 * i
+            rows, agg = self.sample(entries, after=after, ts=ts)
+            results.append((rows, agg))
+            complete = agg["n_components_complete"] == 3
+            ticks.append(dict(agg, ts_unix=ts, process_alive=complete, membership_complete=complete))
+            for row in rows:
+                by_label.setdefault(row["label"], []).append(row)
+        write_csv(self.rd / "agg_vllm_000000.csv", ticks)
+        for label, rows in by_label.items():
+            write_csv(self.rd / f"{label}_000000.csv", rows)
+        duration = 5 * len(schedule)
+        (self.rd / "manifest.json").write_text(json.dumps({
+            "duration_s": duration, "started_at_unix": 100, "ended_at_unix": 100 + duration,
+            "duration_seconds_actual": duration, "monitors": {"components": spec()},
+        }))
+        (self.rd / "scope_identity.json").write_text(json.dumps({
+            "scope_version": 2, "root_pid": 10, "root_create_time": 1.0,
+            "pid_namespace": "container", "cgroups": {"": "/docker/test"},
+        }))
+        return results
+
+    def departures(self):
+        return [(p["pid"], p["create_time"]) for record in self.audit() for p in record["departed"]]
+
+    def test_noncore_birth_during_sample_keeps_tick_complete(self):
+        stable = self.entries
+        child = process(31, 20, PTXAS, uss=300_000_000)
+        grown = stable + [child]
+        results = self.run_ticks([(stable, stable), (stable, grown), (grown, grown), (stable, stable)])
+        for _, agg in results:
+            self.assertEqual(agg["scope_error"], "")
+            self.assertEqual(agg["n_components_complete"], 3)
+        rows, agg = results[1]
+        self.assertTrue(agg["membership_changed"])
+        self.assertEqual(agg["scope_pids"], "10;20;21;30")
+        self.assertEqual((agg["uss_bytes"], rows[1]["uss_bytes"]), (1420, 1300))
+        self.assertIn([31, 31.0], self.audit()[1]["post_identities"])
+        rows, agg = results[2]
+        self.assertEqual(agg["scope_pids"], "10;20;21;30;31")
+        self.assertEqual(rows[1]["uss_bytes"], 300_001_300)
+        child["proc"].memory_full_info.assert_called_once()
+        self.assertEqual(self.sampler.lost_identity_error, "")
+        self.assertEqual(self.departures(), [(31, 31.0)])
+        ok, messages, report = soak_check.check_soak(self.rd, min_hours=20 / 3600)
+        self.assertTrue(ok, messages)
+        self.assertEqual((report["ticks"], report["incomplete_ticks"],
+                          report["identity_loss_events"]), (4, 0, 0))
+        ok, messages = validator.check_container_scope(self.rd, spec())
+        self.assertTrue(ok, messages)
+
+    def test_core_birth_during_sample_is_incomplete(self):
+        engine = process(40, 10, "VLLM::EngineCore")
+        _, agg = self.sample(after=self.entries + [engine])
         self.assertEqual(agg["n_components_complete"], 0)
-        record = self.audit()[-1]
-        replacement = next(p for p in record["processes"] if p["pid"] == 21)
+        self.assertIn("membership changed during sampling", agg["scope_error"])
+        self.assertEqual(self.sampler.lost_identity_error, "")
+
+    def test_noncore_pid_reuse_after_exit_is_a_new_identity(self):
+        without = [p for p in self.entries if p["pid"] != 21]
+        reused = without + [process(21, 10, "python different", ctime=99.0)]
+        results = self.run_ticks([(self.entries, self.entries), (without, without),
+                                  (reused, reused), (without, without)])
+        for _, agg in results:
+            self.assertEqual(agg["scope_error"], "")
+            self.assertEqual(agg["n_components_complete"], 3)
+        self.assertEqual(self.sampler.lost_identity_error, "")
+        self.assertIn("21@99.0", results[2][1]["pid_identities"])
+        self.assertEqual(self.departures(), [(21, 21.0), (21, 99.0)])
+        replacement = next(p for p in self.audit()[2]["processes"] if p["pid"] == 21)
         self.assertEqual((replacement["create_time"], replacement["role"]), (99.0, "auxiliary"))
-        departed = record["departed"][0]
-        self.assertEqual((departed["pid"], departed["create_time"], departed["role"]),
-                         (21, 21.0, "engine"))
+        ok, messages, report = soak_check.check_soak(self.rd, min_hours=20 / 3600)
+        self.assertTrue(ok, messages)
+        self.assertEqual(report["transient_departures"], 2)
+        ok, messages = validator.check_container_scope(self.rd, spec())
+        self.assertTrue(ok, messages)
+
+    def test_noncore_pid_reused_inside_the_pass_is_dropped_as_vanished(self):
+        reused = [p if p["pid"] != 30 else process(30, 10, "python other", ctime=77.0)
+                  for p in self.entries]
+        _, agg = self.sample(after=reused)
+        self.assertEqual(agg["scope_error"], "")
+        self.assertEqual(agg["n_components_complete"], 3)
+        self.assertEqual(agg["scope_pids"], "10;20;21")
+        self.assertEqual(self.audit()[-1]["departed"][0]["create_time"], 30.0)
+        self.assertEqual(self.sampler.lost_identity_error, "")
+
+    def test_core_pid_reused_inside_the_pass_latches(self):
+        reused = [p if p["pid"] != 20 else process(20, 10, "VLLM::EngineCore", ctime=77.0)
+                  for p in self.entries]
+        _, agg = self.sample(after=reused)
+        self.assertEqual(agg["n_components_complete"], 0)
+        self.assertIn("PID 20 reused before sampling", self.sampler.lost_identity_error)
+
+    def test_core_pid_reappearing_with_new_create_time_latches(self):
+        self.sample(model={20, 21})  # 21 is core by GPU evidence, not by pattern.
+        without = [p for p in self.entries if p["pid"] != 21]
+        self.sample(without, model={20}, ts=105)
+        self.assertIn("lost/replaced", self.sampler.lost_identity_error)
+        reused = without + [process(21, 20, "python engine child", ctime=99.0)]
+        _, agg = self.sample(reused, model={20}, ts=110)
+        self.assertEqual(agg["n_components_complete"], 0)
+        self.assertIn("(21; 21.0)", agg["scope_error"])
 
 
 class PartitionCorrections(ScopeFixture):

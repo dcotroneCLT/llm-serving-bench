@@ -8,7 +8,47 @@ Last updated: 2026-11-21 (ET).
 
 ---
 
-## RESUME HERE (2026-11-21): rerun implementation reviewed, GO after one small fix
+## RESUME HERE (2026-11-22): W1 soak, Triton completed, vLLM aborted by a transient child
+
+Box timeline 2026-11-21 (UTC): old campaign CLOSED 13:33 (evidence in
+`state/closed/dow_campaign_state_20261121T133325Z`); orderly reboot 13:34-13:36
+(kernel 7.0.0-42, driver 580.159.03, all GPUs 0 MiB, timers masked); snapshot
+in `~/wosar/ops/*_rerun_w1` (taken twice, harmless); soak started 14:53 at
+e182976, log `~/wosar/ops/rerun_soak.log`.
+
+- soak_triton_r01: ran the full 6 h 15 min. soak_check.py still to be run.
+- soak_vllm_r01: FAILED twice (rc=2), both times 268 s after readyz. Cause:
+  EngineCore spawned a short-lived child,
+  `.../site-packages/triton/backends/nvidia/bin/ptxas ... /tmp/tmpXXXX.ptx`
+  (JIT compilation of a GPU kernel by the Python `triton` compiler package,
+  unrelated to Triton Inference Server), at the first burst (7 concurrent
+  requests). It was alive on one 5 s tick and gone on the next; the sampler
+  latched "sampled process identity lost/replaced" and launch_cell tore the run
+  down after three health checks. Deterministic with the fixed seed.
+
+Consequences: every 36 h vLLM run would have aborted after about 5 minutes.
+The same child can appear inside the Triton container (same vLLM); it is seen
+only if alive on a tick, so the Triton soak passing does not exclude it.
+
+Decision: the latch stays for core identities (container root, engine-pattern
+and orchestration-pattern processes, any identity that ever held a GPU
+context). The exit of any other process is a recorded transient departure, not
+a scope failure. Prompt sent to Claude Code 2026-11-22. After the fix: rerun
+the vLLM soak only, then soak_check on both, then W1 calibration.
+
+Do not use `--resume --rerun-failed` before the fix is pulled on the box.
+
+Review of 27069e4 (2026-11-22): core/transient split is correct (core loss
+still latches, transient exit recorded in `departed`, 661 tests pass). Two
+false-failure paths remain and were sent back before the soak is repeated:
+(a) a non-core process born during the sampling pass marks the tick incomplete,
+which fails the soak's 100% criterion for a harmless event; (b) the run-wide
+`pid_create_times` latch aborts a run when the kernel legitimately recycles the
+PID of a transient that exited cleanly. Not yet pushed to origin.
+
+---
+
+## 2026-11-21: rerun implementation reviewed, GO after one small fix
 
 Independent review of the nine rerun commits (0cbd87e..1cbc3d7) for the
 three-window Triton/vLLM rerun (`extension_dow_rescoped`, docs/rerun_windows.md).

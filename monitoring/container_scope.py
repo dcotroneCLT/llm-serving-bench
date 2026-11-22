@@ -96,7 +96,6 @@ class ContainerSampler:
         self.cgroups = None
         self.active: dict[tuple[int, float], dict] = {}
         self.core: set[tuple[int, float]] = set()
-        self.pid_create_times: dict[int, float] = {}
         self.role_history: dict[tuple[int, float], str] = {}
         self.previous_layout = None
         self.lost_identity_error = ""
@@ -179,18 +178,19 @@ class ContainerSampler:
                 roles[pid] = "auxiliary"
         return roles
 
+    def _core_pattern(self, identity: tuple[int, float], cmd: str) -> bool:
+        return (identity == (self.root_pid, self.root_create_time) or
+                bool(self.engine_pattern.search(cmd)) or bool(self.orchestration_pattern.search(cmd)))
+
     def _observe(self, inventory: list[dict], roles: dict[int, str], ts: float) -> None:
         for entry in inventory:
             identity = _identity(entry)
+            # Identity is (PID, create time): a PID number seen again with a new
+            # create time is a new identity. A core identity replaced this way is
+            # absent from the post-sample inventory, and core loss latches.
             pid, ctime = identity
-            old_ctime = self.pid_create_times.setdefault(pid, ctime)
-            if old_ctime != ctime and not self.lost_identity_error:
-                self.lost_identity_error = (
-                    f"sampled process identity lost/replaced: PID {pid} reused "
-                    f"({old_ctime} -> {ctime})")
             cmd = entry["cmdline"]
-            if (identity == (self.root_pid, self.root_create_time) or self.engine_pattern.search(cmd) or
-                    self.orchestration_pattern.search(cmd)):
+            if self._core_pattern(identity, cmd):
                 self.core.add(identity)
             record = self.active.setdefault(identity, {"pid": pid, "create_time": ctime,
                                                        "first_seen_ts": ts})
@@ -232,8 +232,10 @@ class ContainerSampler:
                 pid, ctime = _identity(entry)
                 try:
                     if psutil.Process(pid).create_time() != ctime:
-                        self.lost_identity_error = f"PID {pid} reused before sampling"
-                        raise ValueError(self.lost_identity_error)
+                        if (pid, ctime) in self.core:
+                            self.lost_identity_error = f"PID {pid} reused before sampling"
+                            raise ValueError(self.lost_identity_error)
+                        raise psutil.NoSuchProcess(pid)  # Non-core: it vanished.
                     mem = entry["proc"].memory_full_info()
                 except psutil.NoSuchProcess:
                     vanished.add((pid, ctime))
@@ -281,8 +283,12 @@ class ContainerSampler:
             before = [p for p in before if _identity(p) not in dropped]
             for pid, _ in dropped:
                 sampled.pop(pid, None)
-            if added_during_sample and not error:
-                error = "membership changed during sampling"
+            # A non-core birth during the pass is registered by _observe and
+            # sampled from the next tick; it is not part of this tick's sums.
+            core_born = {key for key in added_during_sample
+                         if key in self.core or key[0] in gpu_pids}
+            if core_born and not error:
+                error = f"membership changed during sampling: core {sorted(core_born)}"
         else:
             before = []
 

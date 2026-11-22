@@ -126,10 +126,11 @@ class Sampling(ScopeFixture):
         _, agg = self.sample(new)
         self.assertIn("lost/replaced", agg["scope_error"])
 
-    def test_birth_during_sample_is_incomplete_until_stable(self):
-        new = self.entries + [process(31)]
+    def test_core_birth_during_sample_is_incomplete_until_stable(self):
+        new = self.entries + [process(31, 10, "VLLM::EngineCore")]
         _, agg = self.sample(after=new)
         self.assertEqual(agg["n_components_complete"], 0)
+        self.assertIn("membership changed during sampling", agg["scope_error"])
         _, agg = self.sample(new)
         self.assertEqual(agg["n_components_complete"], 3)
 
