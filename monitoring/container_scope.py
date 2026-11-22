@@ -20,7 +20,12 @@ import psutil
 
 MEMORY_FIELDS = ("uss_bytes", "rss_bytes", "vms_bytes", "pss_bytes")
 SCOPE_FIELDS = ["model_scope_complete", "membership_changed", "scope_error",
-                "pid_identities", "model_pids", "scope_pids", "gpu_pids"]
+                "pid_identities", "model_pids", "scope_pids", "gpu_pids",
+                "n_transient_pids", "transient_uss_bytes"]
+
+
+def _identity(entry: dict) -> tuple[int, float]:
+    return entry["pid"], entry["create_time"]
 
 
 def _cgroups(pid: int) -> dict[str, str]:
@@ -89,7 +94,9 @@ class ContainerSampler:
             raise ValueError("model scope requires GPU devices")
         self.namespace = None
         self.cgroups = None
-        self.previous: set[tuple[int, float]] = set()
+        self.active: dict[tuple[int, float], dict] = {}
+        self.core: set[tuple[int, float]] = set()
+        self.pid_create_times: dict[int, float] = {}
         self.role_history: dict[tuple[int, float], str] = {}
         self.previous_layout = None
         self.lost_identity_error = ""
@@ -97,13 +104,18 @@ class ContainerSampler:
         self.lock = threading.Lock()
 
     def inventory(self) -> list[dict]:
-        root = psutil.Process(self.root_pid)
-        if root.create_time() != self.root_create_time:
-            raise ValueError("container root PID was reused")
-        if _namespace_pid(self.root_pid) != 1:
-            raise ValueError("container root must be namespace PID1, not an engine child")
-        namespace = _namespace(self.root_pid)
-        cgroups = _cgroups(self.root_pid)
+        try:
+            root = psutil.Process(self.root_pid)
+            if root.create_time() != self.root_create_time:
+                self.lost_identity_error = "container root PID was reused"
+                raise ValueError(self.lost_identity_error)
+            if _namespace_pid(self.root_pid) != 1:
+                raise ValueError("container root must be namespace PID1, not an engine child")
+            namespace = _namespace(self.root_pid)
+            cgroups = _cgroups(self.root_pid)
+        except (FileNotFoundError, ProcessLookupError, psutil.NoSuchProcess) as exc:
+            self.lost_identity_error = "container root process identity lost"
+            raise ValueError(self.lost_identity_error) from exc
         if namespace == _namespace(os.getpid()) or not _within_cgroups(cgroups, cgroups):
             raise ValueError("container scope is not isolated from the host")
         if self.namespace is None:
@@ -135,8 +147,9 @@ class ContainerSampler:
                               "create_time": proc.create_time(), "cmdline": " ".join(proc.cmdline())})
             except (FileNotFoundError, ProcessLookupError, psutil.NoSuchProcess):
                 continue  # The post-sample inventory catches membership races.
-        if self.root_pid not in {p["pid"] for p in found}:
-            raise ValueError("container PID1 missing from scope")
+        if (self.root_pid, self.root_create_time) not in {_identity(p) for p in found}:
+            self.lost_identity_error = "container PID1 missing from scope: identity lost/replaced"
+            raise ValueError(self.lost_identity_error)
         return found
 
     def partition(self, inventory: list[dict]) -> dict[int, str]:
@@ -166,6 +179,23 @@ class ContainerSampler:
                 roles[pid] = "auxiliary"
         return roles
 
+    def _observe(self, inventory: list[dict], roles: dict[int, str], ts: float) -> None:
+        for entry in inventory:
+            identity = _identity(entry)
+            pid, ctime = identity
+            old_ctime = self.pid_create_times.setdefault(pid, ctime)
+            if old_ctime != ctime and not self.lost_identity_error:
+                self.lost_identity_error = (
+                    f"sampled process identity lost/replaced: PID {pid} reused "
+                    f"({old_ctime} -> {ctime})")
+            cmd = entry["cmdline"]
+            if (identity == (self.root_pid, self.root_create_time) or self.engine_pattern.search(cmd) or
+                    self.orchestration_pattern.search(cmd)):
+                self.core.add(identity)
+            record = self.active.setdefault(identity, {"pid": pid, "create_time": ctime,
+                                                       "first_seen_ts": ts})
+            record.update(cmdline=cmd, role=roles[pid], last_seen_ts=ts)
+
     def tick(self, ts: float) -> tuple[list[dict], dict[str, dict]]:
         # Watchdog can abandon a timed-out call. Never let its replacement race
         # the original thread's membership/identity state.
@@ -178,14 +208,18 @@ class ContainerSampler:
 
     def _tick(self, ts: float) -> tuple[list[dict], dict[str, dict]]:
         error, model_complete, changed = "", False, False
-        before, sampled, model_pids, gpu_pids, roles = [], {}, set(), set(), {}
+        before, after = None, None
+        sampled, model_pids, gpu_pids, roles, vanished = {}, set(), set(), {}, set()
+        previous = set(self.active)
         try:
             before = self.inventory()
+            roles = self.partition(before)
+            self._observe(before, roles, ts)
             gpu_pids = gpu_compute_pids(self.devices)
             scope_pids = {p["pid"] for p in before}
+            self.core.update(_identity(p) for p in before if p["pid"] in gpu_pids)
             if not gpu_pids <= scope_pids:
                 raise ValueError(f"GPU PIDs outside scope: {sorted(gpu_pids - scope_pids)}")
-            roles = self.partition(before)
             if self.lost_identity_error:
                 raise ValueError(self.lost_identity_error)
             ambiguous = {pid for pid in gpu_pids if roles[pid] == "auxiliary"}
@@ -195,48 +229,72 @@ class ContainerSampler:
             if not model_pids:
                 raise ValueError("ambiguous inference role: no GPU process belongs to a verified engine subtree")
             for entry in before:
-                pid, ctime = entry["pid"], entry["create_time"]
-                if psutil.Process(pid).create_time() != ctime:
-                    raise ValueError(f"PID {pid} reused before sampling")
-                mem = entry["proc"].memory_full_info()
+                pid, ctime = _identity(entry)
+                try:
+                    if psutil.Process(pid).create_time() != ctime:
+                        self.lost_identity_error = f"PID {pid} reused before sampling"
+                        raise ValueError(self.lost_identity_error)
+                    mem = entry["proc"].memory_full_info()
+                except psutil.NoSuchProcess:
+                    vanished.add((pid, ctime))
+                    continue
                 values = {f: getattr(mem, f.removesuffix("_bytes"), None) for f in MEMORY_FIELDS}
                 if any(v is None or not math.isfinite(v) or v < 0 for v in values.values()):
                     raise ValueError(f"PID {pid}: USS/RSS/VMS/PSS unavailable")
                 sampled[pid] = values
             after = self.inventory()
-            identities = {(p["pid"], p["create_time"]) for p in before}
-            post_identities = {(p["pid"], p["create_time"]) for p in after}
-            # A disappearing/replaced process can reset memory. Latch the failure
-            # instead of accepting a lower total on subsequent stable ticks.
-            lost = (self.previous | identities) - post_identities
-            if lost:
-                self.lost_identity_error = f"sampled process identity lost/replaced: {sorted(lost)}"
-            changed = identities != post_identities or bool(self.previous and identities != self.previous)
-            self.previous = post_identities
-            layout = (tuple(sorted((p["pid"], p["create_time"], p["ppid"], roles[p["pid"]], p["cmdline"])
-                                   for p in before)), tuple(sorted(gpu_pids)))
-            if changed or layout != self.previous_layout:
-                audit = self.output_dir / "scope_membership.jsonl"
-                with audit.open("a") as stream:
-                    stream.write(json.dumps({"ts_unix": ts, "model_pids": sorted(model_pids),
-                                             "gpu_pids": sorted(gpu_pids),
-                                             "processes": [
-                                                 {k: v for k, v in entry.items() if k != "proc"} |
-                                                 {"role": roles[entry["pid"]]} for entry in before],
-                                             "post_identities": sorted(post_identities)}) + "\n")
-                audit.chmod(0o644)
-                self.previous_layout = layout
-            if self.lost_identity_error:
-                raise ValueError(self.lost_identity_error)
-            if identities != post_identities:
-                raise ValueError("membership changed during sampling")
-            model_complete = model_pids <= set(sampled)
-            if model_complete:
-                self.role_history.update({(p["pid"], p["create_time"]): roles[p["pid"]] for p in before})
         except (OSError, psutil.Error, ValueError, subprocess.SubprocessError) as exc:
             error = str(exc)
 
+        if before is not None:
+            identities = {_identity(p) for p in before}
+            post_identities = {_identity(p) for p in after} if after is not None else identities
+            added_during_sample = post_identities - identities
+            if after is not None:
+                self._observe(after, self.partition(after) if added_during_sample else roles, ts)
+            post_identities = post_identities - vanished
+            lost = set(self.active) - post_identities
+            core_lost = lost & self.core
+            if core_lost and not self.lost_identity_error:
+                self.lost_identity_error = f"sampled process identity lost/replaced: {sorted(core_lost)}"
+            departed = [self.active[key] for key in sorted(lost - self.core)]
+            for key in lost:
+                del self.active[key]
+            changed = identities != post_identities or bool(previous and identities != previous)
+            layout = (tuple(sorted((p["pid"], p["create_time"], p["ppid"], roles[p["pid"]], p["cmdline"])
+                                   for p in before)), tuple(sorted(gpu_pids)))
+            if changed or departed or layout != self.previous_layout:
+                audit = self.output_dir / "scope_membership.jsonl"
+                try:
+                    with audit.open("a") as stream:
+                        stream.write(json.dumps({
+                            "ts_unix": ts, "model_pids": sorted(model_pids), "gpu_pids": sorted(gpu_pids),
+                            "processes": [{k: v for k, v in p.items() if k != "proc"} |
+                                          {"role": roles[p["pid"]]} for p in before],
+                            "post_identities": sorted(post_identities), "departed": departed,
+                        }) + "\n")
+                    audit.chmod(0o644)
+                    self.previous_layout = layout
+                except OSError as exc:
+                    error = str(exc)
+            dropped = (identities - post_identities) - self.core
+            before = [p for p in before if _identity(p) not in dropped]
+            for pid, _ in dropped:
+                sampled.pop(pid, None)
+            if added_during_sample and not error:
+                error = "membership changed during sampling"
+        else:
+            before = []
+
+        error = self.lost_identity_error or error
+        if not error:
+            model_complete = bool(model_pids) and model_pids <= sampled.keys()
+            if model_complete:
+                self.role_history.update({_identity(p): roles[p["pid"]] for p in before})
+
         complete = not error and model_complete
+        transient = [sampled[p["pid"]] for p in before
+                     if p["pid"] in sampled and _identity(p) not in self.core]
         rows = []
         for comp in self.components:
             members = [p for p in before if roles.get(p["pid"]) == comp["role"]]
@@ -260,6 +318,8 @@ class ContainerSampler:
             "scope_pids": ";".join(str(p["pid"]) for p in before),
             "model_pids": ";".join(map(str, sorted(model_pids))),
             "gpu_pids": ";".join(map(str, sorted(gpu_pids))),
+            "n_transient_pids": len(transient),
+            "transient_uss_bytes": sum(s["uss_bytes"] for s in transient),
             **{f: sum(s[f] for s in sampled.values()) if complete else None for f in MEMORY_FIELDS},
         }
         return rows, {"engine": aggregate}

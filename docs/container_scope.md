@@ -58,23 +58,38 @@ scope. `gpu_pids` records every compute context; `model_pids` records its subset
 inside verified engine subtrees. Under strict serialism an outside GPU process
 is a failure. `model_scope_complete` requires coverage and an identified engine.
 
-Births during a sample invalidate that tick; stable new processes can enter the
-next sample. Loss or replacement of a previously sampled identity is latched
-as incomplete for the rest of the run: memory resets must not masquerade as
-aging steps. The production launcher's existing consecutive-health-failure
-policy aborts the run and preserves its evidence. Managed and attached runs use
+Core identities are keyed by PID and creation time. PID1, processes matching
+the configured engine or orchestration pattern, and any process ever observed
+with a GPU context are core for the rest of the run. A core exit or observed
+PID reuse is latched as incomplete for the rest of the run. The production
+launcher's consecutive-health-failure policy aborts the run and preserves its
+evidence. Managed and attached runs use
 the same completeness/freshness policy, including a final evidence check after
 monitor flush. Monitor stalls and missing model coverage fail that check. Calibration sweeps,
 which do not start the memory monitors, retain container-liveness checks.
+
+Births during a sample invalidate that tick. A new process present at the start
+of the next tick can be sampled. Non-core processes, including resource
+trackers and short-lived compiler children such as `ptxas`, contribute to
+their role and the total while sampled. Their exits are expected. A non-core
+process that vanishes during a tick is excluded from that tick's membership and
+memory totals, and the sample remains complete if all other checks pass.
 
 Additional evidence:
 
 - scope_identity.json: namespace, cgroup, PID1/create-time, GPU devices.
 - scope_membership.jsonl: initial membership and changes, cmdlines, ancestry,
-  creation times, role assignment and GPU PIDs.
+  creation times, role assignment and GPU PIDs. The `departed` list records
+  non-core exits with PID, creation time, cmdline, role and first/last observed
+  tick timestamps. A process seen on one tick has a zero-second observed span.
 - Aggregate CSV: sampled identities, scoped/model PIDs, completeness flags,
   membership changes and error reason. Invalid totals are blank and
-  `process_alive=False`, so existing analysis excludes them.
+  `process_alive=False`, so existing analysis excludes them. The additive
+  `n_transient_pids` and `transient_uss_bytes` columns count non-core processes
+  sampled on the tick and sum their USS already included in the total.
+  Schema version 2 and existing columns retain their meanings. Archived v2
+  rows may omit the new fields, and loss exemptions require explicit departure
+  evidence in the audit.
 
 Both validator modes first reject unfinished/interrupted runs, failed drain or
 teardown, missing streams, insufficient duration, sparse/duplicate/out-of-order
@@ -88,8 +103,11 @@ post-warmup bins, but never requires a significant aging trend: stationary data
 are valid. Prefix-repeat expectations come from saved client configuration or
 manifest (CLI override is explicit), including zero and center-point targets.
 
-Stepness masks first differences across process-identity changes, including
-births, so process-count growth is not classified as allocator growth. Batch
+Stepness masks first differences across process births and exits, including
+both boundaries of a one-tick process. In a 5-minute bin with a stationary
+baseline at 5-second cadence, a one-tick 300 MB increase leaves the USS median
+unchanged. With a variable baseline a single sample can move the median by one
+order-statistic rank, and sparse bins have less protection. Batch
 discovery includes finalized, non-interrupted DoW manifests whose run_id matches
 their directory; it excludes live, failed, archived-copy and short validation
 runs. Use explicit --run-dir for diagnostics on those excluded runs.

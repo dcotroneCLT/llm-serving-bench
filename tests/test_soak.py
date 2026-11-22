@@ -119,14 +119,16 @@ class SamplerRun(ScopeFixture):
         self.assertEqual(report["identities_added"], 1)
         self.assertTrue(any("+ 31@31.0" in m and "late_helper" in m for m in msgs), msgs)
 
-    def test_lost_process_latches_and_fails(self):
-        self.run_ticks([self.entries] * 5 + [self.entries[:-1]] * 5)
+    def test_lost_core_process_fails_check_five(self):
+        api = process(31, 10, "python -m vllm.entrypoints.openai.api_server")
+        self.run_ticks([self.entries + [api]] * 5 + [self.entries] * 5)
         ok, msgs, report = self.check()
         self.assertFalse(ok)
         self.assertGreater(report["identity_loss_events"], 0)
         self.assertGreater(report["incomplete_ticks"], 0)
-        self.assertEqual(report["identities_removed"], 1)
-        self.assertTrue(any("- 30@30.0" in m for m in msgs), msgs)
+        self.assertEqual(report["core_identities_removed"], 1)
+        self.assertTrue(any("FAIL: core process identities disappeared" in m for m in msgs), msgs)
+        self.assertTrue(any("- 31@31.0" in m for m in msgs), msgs)
 
     def test_model_outside_engine_subtree_fails(self):
         self.run_ticks([self.entries] * 5)

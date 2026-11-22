@@ -62,7 +62,7 @@ class ScopeFixture(unittest.TestCase):
         self.entries = inventory()
         self.pmap = {p["pid"]: p["proc"] for p in self.entries}
 
-    def sample(self, entries=None, after=None, model=None):
+    def sample(self, entries=None, after=None, model=None, ts=100.0):
         entries = self.entries if entries is None else entries
         after = entries if after is None else after
         all_entries = entries + after
@@ -70,7 +70,7 @@ class ScopeFixture(unittest.TestCase):
         with mock.patch.object(self.sampler, "inventory", side_effect=[entries, after]), \
              mock.patch.object(cs, "gpu_compute_pids", return_value={20} if model is None else model), \
              mock.patch.object(cs.psutil, "Process", side_effect=lambda pid: pmap[pid]):
-            rows, groups = self.sampler.tick(100.0)
+            rows, groups = self.sampler.tick(ts)
         return rows, groups["engine"]
 
 
@@ -101,12 +101,13 @@ class Sampling(ScopeFixture):
         _, agg = self.sample(model={20, 999})
         self.assertEqual(agg["n_components_complete"], 0)
 
-    def test_same_tick_exit_is_incomplete_and_latched(self):
+    def test_same_tick_engine_exit_is_incomplete_and_latched(self):
         self.sample()
-        _, broken = self.sample(after=self.entries[:-1])
+        remaining = [p for p in self.entries if p["pid"] != 20]
+        _, broken = self.sample(after=remaining)
         self.assertTrue(broken["membership_changed"])
         self.assertEqual(broken["n_components_complete"], 0)
-        _, stable = self.sample(self.entries[:-1])
+        _, stable = self.sample(remaining)
         self.assertEqual(stable["n_components_complete"], 0)
         self.assertIn("lost/replaced", stable["scope_error"])
 
@@ -116,6 +117,8 @@ class Sampling(ScopeFixture):
         _, agg = self.sample(new, model={40})
         self.assertEqual(agg["n_components_complete"], 0)
         self.assertIsNone(agg["uss_bytes"])
+        _, stable = self.sample(new, model={40}, ts=105)
+        self.assertIn("lost/replaced", stable["scope_error"])
 
     def test_pid_reuse_between_ticks_is_detected(self):
         self.sample()
@@ -225,6 +228,12 @@ class RecordedEvidence(ScopeFixture):
         return validator.check_container_scope(self.rd, spec())[0]
 
     def test_valid_archived_evidence_passes(self):
+        for field in ("n_transient_pids", "transient_uss_bytes"):
+            del self.agg[field]
+        path = self.rd / "scope_membership.jsonl"
+        record = json.loads(path.read_text())
+        del record["departed"]
+        path.write_text(json.dumps(record) + "\n")
         self.assertTrue(self.check())
 
     def test_overlap_fails(self):

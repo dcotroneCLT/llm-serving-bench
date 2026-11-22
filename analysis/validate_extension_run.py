@@ -53,6 +53,34 @@ def _pids(value) -> set[int]:
     return {int(p) for p in re.split(r"[;,]", value or "") if p.strip()}
 
 
+def _process_identity(process: dict) -> tuple[int, float]:
+    return process["pid"], process["create_time"]
+
+
+def read_membership_audit(run_dir: Path) -> list[dict]:
+    path = run_dir / "scope_membership.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    if not records:
+        raise ValueError("scope_membership.jsonl is empty")
+    return records
+
+
+def audit_membership_changes(records: list[dict]):
+    """Compare the saved inventories, using explicit evidence for non-core exits."""
+    previous, process_info = set(), {}
+    for record in records:
+        before = {_process_identity(p): p for p in record["processes"]}
+        process_info.update(before)
+        post = {tuple(pair) for pair in record.get("post_identities", before)}
+        added = (before.keys() | post) - previous
+        removed = (previous | before.keys()) - post
+        departed = {_process_identity(p): p for p in record.get("departed", [])}
+        if not departed.keys() <= removed:
+            raise ValueError("transient departure is inconsistent with the saved process inventory")
+        yield record["ts_unix"], added, removed - departed.keys(), departed, process_info
+        previous = post
+
+
 def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
     """Validate saved scope evidence at every complete tick, not just PID unions.
 
@@ -76,6 +104,18 @@ def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
         complete = [r for r in rows if r.get("process_alive", "").lower() == "true"]
         if not rows or len(complete) < 0.95 * len(rows):
             return False, [f"    FAIL: only {len(complete)}/{len(rows)} complete container ticks (minimum 95%)"]
+        for row in rows:
+            if re.search(r"identity lost|lost/replaced|reused", row.get("scope_error") or ""):
+                raise ValueError(f"process loss/replacement at {row['ts_unix']}: {row['scope_error']}")
+        departures = {}
+        if (run_dir / "scope_membership.jsonl").exists():
+            records = read_membership_audit(run_dir)
+            for ts, _, core_lost, departed, _ in audit_membership_changes(records):
+                if core_lost:
+                    raise ValueError(f"core process identities disappeared at {ts}: {sorted(core_lost)}")
+                departures.update({key: (float(ts), p) for key, p in departed.items()})
+        transient_uss = [int(r["transient_uss_bytes"]) for r in rows
+                         if r.get("transient_uss_bytes")]
         by_label = {}
         for comp in components:
             indexed = {}
@@ -85,6 +125,8 @@ def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
                 indexed[row["ts_unix"]] = row
             by_label[comp["label"]] = indexed
         seen_ts, previous_identities, role_history = set(), set(), {}
+        previous_ts = -math.inf
+        gpu_identities, pid_create_times = set(), {}
         for agg in complete:
             ts = agg["ts_unix"]
             if ts in seen_ts:
@@ -127,22 +169,34 @@ def check_container_scope(run_dir: Path, spec: dict) -> tuple[bool, list[str]]:
                     float(identities[str(root_pid)]) != spec["root_create_time"]):
                 raise ValueError(f"process identity evidence mismatch at {ts}")
             current_identities = {(int(pid), float(ct)) for pid, ct in identities.items()}
+            gpu_identities.update(key for key in current_identities if key[0] in gpu_pids)
             for pid, ctime in current_identities:
                 key = (pid, ctime)
+                if pid_create_times.setdefault(pid, ctime) != ctime:
+                    raise ValueError(f"accepted memory series spans PID {pid} reuse at {ts}")
                 if key in role_history and role_history[key] != roles[pid]:
                     raise ValueError(f"process identity changed semantic role at {ts}")
                 role_history[key] = roles[pid]
-            if previous_identities - current_identities:
-                raise ValueError(f"accepted memory series spans process loss/replacement at {ts}")
+            for key in previous_identities - current_identities:
+                departure = departures.get(key)
+                if (key in gpu_identities or departure is None or
+                        not previous_ts < departure[0] <= float(ts)):
+                    raise ValueError(f"accepted memory series spans process loss/replacement at {ts}")
             previous_identities = current_identities
+            previous_ts = float(ts)
             for field, total in sums.items():
                 value = float(agg[field])
                 if not math.isfinite(value) or abs(value - total) > max(1.0, abs(total) * 1e-9):
                     raise ValueError(f"container {field} != sum of components at {ts}")
+        commands = sorted({Path(p["cmdline"].split(maxsplit=1)[0]).name if p["cmdline"].strip()
+                           else "(unknown)" for _, p in departures.values()})
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return False, [f"    FAIL: container scope evidence: {exc}"]
     return True, [f"    whole-container scope: {len(complete)}/{len(rows)} ticks complete; "
-                  "PID1 + model covered, disjoint components, memory sums verified"]
+                  "PID1 + model covered, disjoint components, memory sums verified",
+                  f"    transient departures: {len(departures)}, "
+                  f"commands: {', '.join(commands) or 'none'}, "
+                  f"maximum transient_uss_bytes: {max(transient_uss) if transient_uss else 'unavailable'}"]
 
 
 def check_component_pid_map(run_dir: Path, components: list[dict]) -> tuple[bool, list[str]]:

@@ -22,9 +22,8 @@ runs, where an identity-loss latch would abort the run. PASS requires ALL of:
      scope_error, three complete components;
   4. on every tick the model-holding GPU process(es) lie inside the ENGINE
      component's PID set (the engine subtree) and among the GPU compute PIDs;
-  5. process-set changes are LISTED from scope_membership.jsonl (identities
-     added / removed between audit records, layout-only changes); any removed
-     identity fails the check (it would have latched a production run).
+  5. process-set changes are LISTED from scope_membership.jsonl. Core exits
+     fail the check. Transient exits are reported with their observed lifetime.
 
 Usage:
   python3 analysis/soak_check.py --run-dir <run_dir> [--min-hours 6] [--json out.json]
@@ -41,7 +40,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from validate_extension_run import _pids, _read_csvs  # noqa: E402
+from validate_extension_run import (  # noqa: E402
+    _pids, _read_csvs, audit_membership_changes, read_membership_audit,
+)
 
 IDENTITY_LOSS_RE = re.compile(
     r"identity lost|lost/replaced|reused|role change|membership changed during sampling")
@@ -56,42 +57,45 @@ def _true(value) -> bool:
 
 
 def membership_changes(run_dir: Path) -> tuple[list[dict], list[str]]:
-    """Consecutive diffs of scope_membership.jsonl: [{ts, added, removed,
-    layout_only}], plus human-readable lines."""
-    path = run_dir / "scope_membership.jsonl"
-    if not path.exists():
-        raise ValueError("scope_membership.jsonl missing")
-    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if not records:
-        raise ValueError("scope_membership.jsonl is empty")
+    """Report inventory changes and explicitly recorded transient exits."""
+    records = read_membership_audit(run_dir)
     changes, lines = [], []
 
-    def identities(rec):
-        return {f"{p['pid']}@{p['create_time']}": p for p in rec["processes"]}
+    def display(identity):
+        return f"{identity[0]}@{identity[1]}"
 
-    first = identities(records[0])
+    first = records[0]["processes"]
     roles: dict[str, int] = {}
-    for p in first.values():
+    for p in first:
         roles[p.get("role", "?")] = roles.get(p.get("role", "?"), 0) + 1
     lines.append(f"    initial set at {records[0]['ts_unix']}: {len(first)} processes "
                  + ", ".join(f"{r}={n}" for r, n in sorted(roles.items())))
-    previous = first
-    for rec in records[1:]:
-        current = identities(rec)
-        added = sorted(set(current) - set(previous))
-        removed = sorted(set(previous) - set(current))
-        change = {"ts_unix": rec["ts_unix"], "added": added, "removed": removed,
+    for i, (ts, added, core_lost, departed, processes) in enumerate(audit_membership_changes(records)):
+        removed = sorted(core_lost | departed.keys())
+        if i == 0:
+            added = set()
+            if not removed:
+                continue
+        change = {"ts_unix": ts, "added": [display(key) for key in sorted(added)],
+                  "removed": [display(key) for key in removed],
+                  "core_removed": [display(key) for key in sorted(core_lost)],
+                  "departed": [departed[key] for key in sorted(departed)],
                   "layout_only": not added and not removed}
         changes.append(change)
         if change["layout_only"]:
-            lines.append(f"    {rec['ts_unix']}: layout change only (ppid / role / GPU set)")
-        for key in added:
-            p = current[key]
-            lines.append(f"    {rec['ts_unix']}: + {key} role={p.get('role')} cmd={p.get('cmdline', '')[:80]}")
+            lines.append(f"    {ts}: layout change only (ppid / role / GPU set)")
+        for key in sorted(added):
+            p = processes.get(key, {})
+            lines.append(f"    {ts}: + {display(key)} role={p.get('role')} cmd={p.get('cmdline', '')[:80]}")
         for key in removed:
-            p = previous[key]
-            lines.append(f"    {rec['ts_unix']}: - {key} role={p.get('role')} cmd={p.get('cmdline', '')[:80]}")
-        previous = current
+            if key in departed:
+                p = departed[key]
+                lifetime = p["last_seen_ts"] - p["first_seen_ts"]
+                lines.append(f"    {ts}: - {display(key)} transient role={p['role']} "
+                             f"observed lifetime={lifetime:g} s cmd={p['cmdline']}")
+            else:
+                p = processes.get(key, {})
+                lines.append(f"    {ts}: - {display(key)} role={p.get('role')} cmd={p.get('cmdline', '')[:80]}")
     return changes, lines
 
 
@@ -190,20 +194,21 @@ def check_soak(run_dir: Path, min_hours: float = 6.0) -> tuple[bool, list[str], 
 
     try:
         changes, lines = membership_changes(run_dir)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         ok = False
         msgs.append(f"    FAIL: process-set audit: {exc}")
         changes, lines = [], []
     added = sum(len(c["added"]) for c in changes)
     removed = sum(len(c["removed"]) for c in changes)
-    report.update(process_set_changes=changes, identities_added=added, identities_removed=removed)
+    core_removed = sum(len(c["core_removed"]) for c in changes)
+    report.update(process_set_changes=changes, identities_added=added, identities_removed=removed,
+                  core_identities_removed=core_removed, transient_departures=removed - core_removed)
     msgs.append(f"    process-set changes from scope_membership.jsonl: {len(changes)} "
                 f"(identities +{added} / -{removed})")
     msgs += lines
-    if removed:
+    if core_removed:
         ok = False
-        msgs.append("    FAIL: process identities disappeared during the soak (a production run "
-                    "would have latched and aborted)")
+        msgs.append("    FAIL: core process identities disappeared during the soak")
     report["pass"] = ok
     return ok, msgs, report
 

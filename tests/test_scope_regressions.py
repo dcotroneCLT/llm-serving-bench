@@ -10,15 +10,136 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import psutil
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests"))
 from test_container_scope import ScopeFixture, process, spec, write_csv
 import aging_io
+import aging_trends
+from container_scope import ContainerSampler
+import launch_cell
+import soak_check
 import stepness
 import validate_extension_run as validator
+import window_effects
 from run_integrity import check_run_integrity, saved_client_config
+
+
+PTXAS = ("/usr/local/lib/python3.12/site-packages/triton/backends/nvidia/bin/ptxas "
+         "-lineinfo -v --gpu-name sm_89 /tmp/tmpXXXX.ptx -o /tmp/tmpXXXX.ptx.o")
+
+
+class TransientSampling(ScopeFixture):
+    def audit(self):
+        return [json.loads(line) for line in
+                (self.rd / "scope_membership.jsonl").read_text().splitlines()]
+
+    def test_ptxas_replay_keeps_scope_and_launcher_healthy(self):
+        stable = [p for p in self.entries if p["pid"] != 21]
+        child = process(31, 20, PTXAS, uss=300_000_000)
+        health = launch_cell.ContainerScopeHealth(self.rd, "agg_vllm")
+        ticks, by_label = [], {}
+        for i, entries in enumerate((stable, stable + [child], stable)):
+            ts = 100.0 + 5 * i
+            rows, agg = self.sample(entries, ts=ts)
+            self.assertEqual(agg["scope_error"], "")
+            self.assertEqual(agg["n_components_complete"], 3)
+            self.assertEqual(agg["n_transient_pids"], 2 if i == 1 else 1)
+            self.assertEqual(agg["transient_uss_bytes"], 300_000_020 if i == 1 else 20)
+            self.assertEqual(rows[1]["uss_bytes"], 300_001_000 if i == 1 else 1000)
+            self.assertEqual(agg["uss_bytes"], sum(row["uss_bytes"] for row in rows))
+            ticks.append(dict(agg, ts_unix=ts, process_alive=True, membership_complete=True))
+            write_csv(self.rd / "agg_vllm_000000.csv", ticks)
+            self.assertIsNone(health.check(require_evidence=True))
+            for row in rows:
+                by_label.setdefault(row["label"], []).append(row)
+        for label, rows in by_label.items():
+            write_csv(self.rd / f"{label}_000000.csv", rows)
+        self.assertEqual(self.sampler.lost_identity_error, "")
+        self.assertEqual(self.audit()[-1]["departed"], [{
+            "pid": 31, "create_time": 31.0, "cmdline": PTXAS, "role": "engine",
+            "first_seen_ts": 105.0, "last_seen_ts": 105.0,
+        }])
+        manifest = {
+            "duration_s": 15, "started_at_unix": 100, "ended_at_unix": 115,
+            "duration_seconds_actual": 15, "monitors": {"components": spec()},
+        }
+        (self.rd / "manifest.json").write_text(json.dumps(manifest))
+        (self.rd / "scope_identity.json").write_text(json.dumps({
+            "scope_version": 2, "root_pid": 10, "root_create_time": 1.0,
+            "pid_namespace": "container", "cgroups": {"": "/docker/test"},
+        }))
+        ok, messages, report = soak_check.check_soak(self.rd, min_hours=15 / 3600)
+        self.assertTrue(ok, messages)
+        self.assertEqual(report["transient_departures"], 1)
+        self.assertTrue(any(PTXAS in m and "observed lifetime=0 s" in m for m in messages))
+        ok, messages = validator.check_container_scope(self.rd, spec())
+        self.assertTrue(ok, messages)
+        self.assertIn("transient departures: 1, commands: ptxas, "
+                      "maximum transient_uss_bytes: 300000020", " ".join(messages))
+
+    def test_mid_sample_transients_are_dropped(self):
+        for i, no_such_process in enumerate((True, False), start=1):
+            with self.subTest(no_such_process=no_such_process):
+                child = process(40 + i, 20, PTXAS, uss=300_000_000)
+                if no_such_process:
+                    child["proc"].memory_full_info.side_effect = psutil.NoSuchProcess(child["pid"])
+                rows, agg = self.sample(self.entries + [child], after=self.entries, ts=100 + i * 5)
+                self.assertEqual(agg["n_components_complete"], 3)
+                self.assertEqual(agg["n_pids_sampled"], 4)
+                self.assertEqual(agg["scope_pids"], "10;20;21;30")
+                self.assertEqual(agg["transient_uss_bytes"], 320)
+                self.assertEqual(rows[1]["uss_bytes"], 1300)
+                self.assertEqual(self.audit()[-1]["departed"][0]["pid"], child["pid"])
+
+    def test_core_vanishing_while_sampling_latches(self):
+        self.entries[1]["proc"].memory_full_info.side_effect = psutil.NoSuchProcess(20)
+        _, agg = self.sample(after=[p for p in self.entries if p["pid"] != 20])
+        self.assertEqual(agg["n_components_complete"], 0)
+        self.assertIn("lost/replaced", self.sampler.lost_identity_error)
+
+    def test_root_loss_latches(self):
+        self.sample()
+        _, agg = self.sample(self.entries[1:])
+        self.assertIn("lost/replaced", agg["scope_error"])
+        self.assertIn("(10; 1.0)", agg["scope_error"])
+        self.assertTrue(self.sampler.lost_identity_error)
+
+    def test_triton_backend_stub_loss_latches(self):
+        triton = yaml.safe_load((REPO / "campaigns/extension/cells/val_triton.yaml").read_text())
+        scope = dict(triton["monitors"]["components"], root_pid=10, root_create_time=1.0,
+                     gpu_devices=[0])
+        self.sampler = ContainerSampler(scope, self.rd)
+        stub = process(31, 10, "/opt/tritonserver/backends/python/triton_python_backend_stub")
+        self.sample(self.entries + [stub])
+        _, agg = self.sample(ts=105)
+        self.assertIn("lost/replaced", agg["scope_error"])
+        self.assertIn("(31; 31.0)", agg["scope_error"])
+        self.assertEqual(self.audit()[-1]["departed"], [])
+
+    def test_gpu_child_remains_core_after_context_is_gone(self):
+        self.sample(model={20, 21})
+        _, agg = self.sample(ts=105)
+        self.assertEqual(agg["n_transient_pids"], 1)
+        _, agg = self.sample([p for p in self.entries if p["pid"] != 21], ts=110)
+        self.assertIn("lost/replaced", agg["scope_error"])
+        self.assertEqual(self.audit()[-1]["departed"], [])
+
+    def test_reused_transient_pid_latches_and_keeps_distinct_identities(self):
+        self.sample()
+        new = [p if p["pid"] != 21 else process(21, 10, "python different", ctime=99.0)
+               for p in self.entries]
+        _, agg = self.sample(new, ts=105)
+        self.assertIn("PID 21 reused", self.sampler.lost_identity_error)
+        self.assertEqual(agg["n_components_complete"], 0)
+        record = self.audit()[-1]
+        replacement = next(p for p in record["processes"] if p["pid"] == 21)
+        self.assertEqual((replacement["create_time"], replacement["role"]), (99.0, "auxiliary"))
+        departed = record["departed"][0]
+        self.assertEqual((departed["pid"], departed["create_time"], departed["role"]),
+                         (21, 21.0, "engine"))
 
 
 class PartitionCorrections(ScopeFixture):
@@ -304,6 +425,36 @@ class Integrity(WholeRunFixture):
 
 
 class MembershipAnalysis(WholeRunFixture):
+    def test_one_tick_300_mb_transient_masks_both_diffs_and_preserves_five_minute_medians(self):
+        duration = 3600
+        self.manifest.update(duration_s=duration, warmup_discard_s=0,
+                             ended_at_unix=self.start + duration, duration_seconds_actual=duration)
+        self.write_manifest()
+        self.aggregates = [dict(self.aggregates[0], ts_unix=self.start + t)
+                           for t in range(0, duration, 5)]
+        self.write_aggregate()
+        write_csv(self.rd / "client/requests_000000.csv", [
+            {"submitted_at_unix": self.start + t, "status": "ok"} for t in range(0, duration, 5)])
+        baseline = aging_trends.load_csvs(self.rd, "agg_vllm")
+        baseline_response = window_effects.compute_response(self.rd)
+        child = process(40, 20, PTXAS, uss=300_000_000)
+        ts = self.aggregates[120]["ts_unix"]
+        _, transient = self.sample(self.entries + [child], ts=ts)
+        _, departed = self.sample(ts=ts + 5)
+        self.aggregates[120].update(transient)
+        self.aggregates[121].update(departed)
+        self.write_aggregate()
+        result = stepness.analyze_run(self.rd, warmup_s=0, n_bootstrap=1, seed=1)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["steps_per_h_1mb"], 0)
+        self.assertEqual(result["steps_per_h_1mb_dVMS"], 0)
+        self.assertEqual(result["n_samples"], len(self.aggregates) - 3)
+        with_transient = aging_trends.load_csvs(self.rd, "agg_vllm")
+        medians = [aging_trends.downsample_to_minutes(frame, "ts_unix", window_effects.BIN_S)["uss_bytes"]
+                   for frame in (baseline, with_transient)]
+        self.assertTrue(medians[0].equals(medians[1]))
+        self.assertEqual(window_effects.compute_response(self.rd), baseline_response)
+
     def test_missing_membership_evidence_cannot_fall_back_to_naive_diffs(self):
         for row in self.aggregates:
             del row["pid_identities"]

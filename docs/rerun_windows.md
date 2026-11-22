@@ -266,11 +266,13 @@ Acceptance (`SOAK: PASS` for both systems):
 - there are zero identity-loss or latched events;
 - every tick has complete scope (100%);
 - the model-holding GPU process is inside the engine subtree on every tick;
-- no process identity disappeared;
+- no core process identity disappeared (PID1, a process matching the engine or
+  orchestration pattern, or a process ever observed with a GPU context);
 - every process-set addition listed from `scope_membership.jsonl` has been read
-  and explained (for example a late helper process).
+  and explained (for example a late helper process). Review each reported
+  transient departure by command line and observed lifetime.
 
-Any FAIL means the 36 h runs would abort on the same event: do not calibrate.
+Resolve any soak failure before calibrating the 36 h runs.
 
 **4. Calibration of window k.**
 
