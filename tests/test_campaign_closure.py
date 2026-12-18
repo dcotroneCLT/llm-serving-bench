@@ -409,6 +409,69 @@ class LongtestStatusShowsClosure(unittest.TestCase):
             self.assertIn(REASON, out)
             self.assertNotIn("--resume", out)
 
+    def _tree_with_two_campaigns(self, tmp: Path) -> Path:
+        """A closed default campaign plus a rerun window with its own state."""
+        (tmp / "scripts").mkdir()
+        shutil.copy(REPO / "scripts" / "longtest_status.sh", tmp / "scripts")
+        ext = tmp / "campaigns" / "extension"
+        (ext / "state").mkdir(parents=True)
+        (ext / "dow_campaign.yaml").write_text(
+            "campaign_id: extension_dow_screening\n"
+            "state_file: state/dow_campaign_state.json\n"
+            f"runs_root: {tmp / 'runs'}\n")
+        (ext / "state" / "dow_campaign_state.json").write_text(json.dumps({
+            "campaign_id": "extension_dow_screening", "state": "CLOSED",
+            "closed_reason": REASON, "closed_at": "2026-11-21", "closed_evidence_dir": "closed/x",
+            "runs": {"old_cell_r01": {"status": "interrupted", "attempts": 1, "last_rc": 2}}}))
+        (ext / "dow_rerun_w1.yaml").write_text(
+            "# comment line\n"
+            "campaign_id: extension_dow_rescoped\n"
+            "state_file: state/dow_rerun_w1_state.json   # own state per window\n"
+            f"runs_root: {tmp / 'runs'}\n")
+        (ext / "state" / "dow_rerun_w1_state.json").write_text(json.dumps({
+            "campaign_id": "extension_dow_rescoped",
+            "runs": {"new_cell_r01": {"status": "completed", "attempts": 1, "last_rc": 0}}}))
+        return ext
+
+    def test_requested_campaign_is_shown_without_pyyaml(self):
+        # Field regression (2026-12-10): run from conda `base`, where PyYAML is
+        # missing, the viewer fell back in silence to the CLOSED default state.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ext = self._tree_with_two_campaigns(tmp)
+            shim = tmp / "bin"
+            shim.mkdir()
+            # -S drops site-packages: `import yaml` fails, the stdlib still works.
+            (shim / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "$@"\n')
+            (shim / "python3").chmod(0o755)
+            env = dict(os.environ, PATH=f"{shim}{os.pathsep}{os.environ['PATH']}")
+            probe = subprocess.run(["python3", "-c", "import yaml"], env=env, capture_output=True)
+            self.assertNotEqual(probe.returncode, 0, "the shim must hide PyYAML")
+            proc = subprocess.run(
+                ["bash", str(tmp / "scripts" / "longtest_status.sh"),
+                 "--campaign-yaml", str(ext / "dow_rerun_w1.yaml")],
+                capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("campaign_id=extension_dow_rescoped", proc.stdout)
+            self.assertIn("state=dow_rerun_w1_state.json", proc.stdout)
+            self.assertIn("new_cell_r01: completed", proc.stdout)
+            self.assertNotIn("old_cell_r01", proc.stdout)
+            self.assertNotIn("CLOSED", proc.stdout)
+
+    def test_unreadable_descriptor_is_an_error_not_another_campaign(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ext = self._tree_with_two_campaigns(tmp)
+            (ext / "not_a_campaign.yaml").write_text("cells: []\n")
+            for target in (ext / "missing.yaml", ext / "not_a_campaign.yaml"):
+                proc = subprocess.run(
+                    ["bash", str(tmp / "scripts" / "longtest_status.sh"),
+                     "--campaign-yaml", str(target)],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 2, target.name)
+                self.assertIn("ERROR", proc.stderr)
+                self.assertNotIn("old_cell_r01", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

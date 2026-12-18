@@ -2,9 +2,11 @@
 # longtest_status.sh -- read-only status of the extension LONG TEST.
 #
 # Safe to run from any second SSH session while run_longtest.sh is live: it only
-# READS state/manifest/log files and `docker ps`, never touches the run, and
-# ALWAYS exits 0. Every step degrades gracefully (missing file -> say so, keep
-# going) so a half-written run dir never makes the viewer fail.
+# READS state/manifest/log files and `docker ps`, never touches the run. Every
+# step degrades gracefully (missing file -> say so, keep going) so a half-written
+# run dir never makes the viewer fail, and it then exits 0. The one exception is
+# a campaign descriptor that cannot be read: that exits 2, because showing some
+# other campaign's state would be worse than showing nothing.
 #
 # Usage:  bash scripts/longtest_status.sh [--campaign-yaml <path>]
 #
@@ -27,10 +29,36 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 STATE_DIR="$REPO_ROOT/campaigns/extension/state"
+
+# The descriptor is read with awk, not PyYAML, so the viewer gives the same
+# answer in any Python environment. It used to parse the yaml with python3 and,
+# when PyYAML was missing (e.g. conda `base` instead of `wosar`), fall back in
+# silence to dow_campaign_state.json: on 2026-12-10 that displayed the CLOSED
+# screening campaign in place of the requested rerun window. A descriptor that
+# cannot be read is now an error (exit 2), never a different campaign's state.
+yaml_top_scalar() {
+    # A top-level `key: value` scalar (campaign yaml keys are unindented); same
+    # reader as campaign_health.sh.
+    local file="$1" key="$2"
+    awk -F': *' -v k="$key" '
+        $1==k { v=$2; sub(/[[:space:]]+#.*/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); print v; exit }
+    ' "$file" 2>/dev/null
+}
+if [ ! -r "$CAMPAIGN_YAML" ]; then
+    echo "[longtest-status] ERROR: campaign yaml not readable: $CAMPAIGN_YAML" >&2
+    exit 2
+fi
+CAMPAIGN_ID="$(yaml_top_scalar "$CAMPAIGN_YAML" "campaign_id")"
+if [ -z "$CAMPAIGN_ID" ]; then
+    echo "[longtest-status] ERROR: could not read campaign_id from $CAMPAIGN_YAML (is it a campaign descriptor?)" >&2
+    exit 2
+fi
+RUNS_ROOT="$(yaml_top_scalar "$CAMPAIGN_YAML" "runs_root")"
 # The state file basename comes from the campaign yaml (state_file:), so the
 # viewer follows whichever campaign it was pointed at -- never a hardwired name
-# that would silently show the wrong queue (longtest_ vs dow_ state).
-STATE_BASENAME="$(python3 -c "import yaml,os; print(os.path.basename(yaml.safe_load(open('$CAMPAIGN_YAML')).get('state_file','') or 'dow_campaign_state.json'))" 2>/dev/null || echo dow_campaign_state.json)"
+# that would silently show the wrong queue. The default matches campaign.py.
+STATE_REL="$(yaml_top_scalar "$CAMPAIGN_YAML" "state_file")"
+STATE_BASENAME="$(basename "${STATE_REL:-state/campaign_state.json}")"
 STATE_FILE="$STATE_DIR/$STATE_BASENAME"
 LOG_DIR="$STATE_DIR/logs"
 
@@ -38,9 +66,7 @@ section() { echo ""; echo "== $* =="; }
 note()    { echo "  $*"; }
 
 echo "[longtest-status] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-RUNS_ROOT="$(python3 -c "import yaml; print(yaml.safe_load(open('$CAMPAIGN_YAML'))['runs_root'])" 2>/dev/null || true)"
-CAMPAIGN_ID="$(python3 -c "import yaml; print(yaml.safe_load(open('$CAMPAIGN_YAML')).get('campaign_id',''))" 2>/dev/null || true)"
+echo "[longtest-status] campaign_id=$CAMPAIGN_ID  descriptor=$(basename "$CAMPAIGN_YAML")  state=$STATE_BASENAME"
 
 # --- operator alert (item 5): surface state/ALERT.json if the campaign left one ---
 ALERT_FILE="$STATE_DIR/ALERT.json"
@@ -153,10 +179,10 @@ else:
     fi
 fi
 
-# --- dyn_* containers (one-liner) ---
-section "dyn_* containers"
+# --- engine containers (one-liner): dyn_* (Dynamo), val_* (Triton, vLLM) ---
+section "engine containers (dyn_*, val_*)"
 if command -v docker >/dev/null 2>&1; then
-    DYN="$(docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -E '^dyn_' || true)"
+    DYN="$(docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -E '^(dyn_|val_)' || true)"
     [ -n "$DYN" ] && echo "$DYN" | sed 's/^/  /' || note "none running"
 else
     note "docker not available"
