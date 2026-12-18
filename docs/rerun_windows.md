@@ -289,11 +289,21 @@ python3 scripts/calibrate_dow.py --campaign-yaml campaigns/extension/dow_rerun_w
 `make_window_grids.py` sets the sweep grids before the sweep, from the July
 calibration of the same cells (W1 lesson, 2026-11-23/25: with the default grids
 three cells needed extra sweeps, about 1.5 days). A cell whose reference
-ceiling is near the top of the default grid gets 2x and 3x the top; a cell
-whose reference ceiling is at the lowest grid point gets half-octave points
-below it. The reference only decides where the grid looks: criteria, selector
-and step sizing are unchanged and every ceiling is measured fresh. Any later
-downward extension also uses half-octave steps.
+ceiling is within 75% of the top of the default grid, or whose reference did
+not saturate, gets 2x and 3x the top, repeated until the grid reaches 1.25x
+the reference. A cell whose reference ceiling is at the lowest grid point, or
+whose reference found no stable point, gets half-octave points below the grid
+(lowest/2, lowest/sqrt 2). Every generated grid contains the default grid. The
+reference only decides where the grid looks: criteria, selector and step
+sizing are unchanged and every ceiling is measured fresh. The table it prints
+names the cells with no usable reference; they keep the default grid.
+
+If a cell still ends `no_stable_point` or `did_not_saturate`, write its next
+grid by hand in the same file and re-run with `--recalibrate <cell>`: keep the
+points already swept and add half-octave points downward, or 2x and 3x upward.
+Do not copy the downward grid suggested in the calibrate_dow summary: it moves
+by full octaves and drops the original points, which on Triton p16 in W1
+halved the ceiling (0.096 against 0.204 once 0.177 was added).
 
 Start long jobs from an interactive tmux session with the `wosar` environment
 active (detach with Ctrl+b, d). `conda activate` inside a `tmux new -d '...'`

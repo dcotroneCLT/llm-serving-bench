@@ -28,7 +28,6 @@ while [ "$#" -gt 0 ]; do
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
-STATE_DIR="$REPO_ROOT/campaigns/extension/state"
 
 # The descriptor is read with awk, not PyYAML, so the viewer gives the same
 # answer in any Python environment. It used to parse the yaml with python3 and,
@@ -37,36 +36,57 @@ STATE_DIR="$REPO_ROOT/campaigns/extension/state"
 # screening campaign in place of the requested rerun window. A descriptor that
 # cannot be read is now an error (exit 2), never a different campaign's state.
 yaml_top_scalar() {
-    # A top-level `key: value` scalar (campaign yaml keys are unindented); same
-    # reader as campaign_health.sh.
+    # A top-level `key: value` scalar (campaign yaml keys are unindented). The
+    # value loses a trailing comment, surrounding quotes, trailing blanks and a
+    # CR, so a hand-edited or CRLF descriptor resolves to the same path.
     local file="$1" key="$2"
     awk -F': *' -v k="$key" '
-        $1==k { v=$2; sub(/[[:space:]]+#.*/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); print v; exit }
+        $1==k { v=$0; sub(/^[^:]*: */,"",v); sub(/\r$/,"",v); sub(/[[:space:]]+#.*/,"",v);
+                sub(/[[:space:]]+$/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); print v; exit }
     ' "$file" 2>/dev/null
 }
-if [ ! -r "$CAMPAIGN_YAML" ]; then
+if [ ! -f "$CAMPAIGN_YAML" ] || [ ! -r "$CAMPAIGN_YAML" ]; then
     echo "[longtest-status] ERROR: campaign yaml not readable: $CAMPAIGN_YAML" >&2
     exit 2
 fi
+CAMPAIGN_DIR="$(cd "$(dirname "$CAMPAIGN_YAML")" && pwd)"
 CAMPAIGN_ID="$(yaml_top_scalar "$CAMPAIGN_YAML" "campaign_id")"
 if [ -z "$CAMPAIGN_ID" ]; then
     echo "[longtest-status] ERROR: could not read campaign_id from $CAMPAIGN_YAML (is it a campaign descriptor?)" >&2
     exit 2
 fi
 RUNS_ROOT="$(yaml_top_scalar "$CAMPAIGN_YAML" "runs_root")"
-# The state file basename comes from the campaign yaml (state_file:), so the
-# viewer follows whichever campaign it was pointed at -- never a hardwired name
-# that would silently show the wrong queue. The default matches campaign.py.
+# The state file is resolved exactly as campaign.py does: state_file relative to
+# the descriptor's directory, default state/campaign_state.json. Logs and
+# ALERT.json live next to it. Never a hardwired directory or name, which could
+# show another campaign's queue.
 STATE_REL="$(yaml_top_scalar "$CAMPAIGN_YAML" "state_file")"
-STATE_BASENAME="$(basename "${STATE_REL:-state/campaign_state.json}")"
-STATE_FILE="$STATE_DIR/$STATE_BASENAME"
+STATE_REL="${STATE_REL:-state/campaign_state.json}"
+case "$STATE_REL" in
+    /*) STATE_FILE="$STATE_REL" ;;
+    *)  STATE_FILE="$CAMPAIGN_DIR/$STATE_REL" ;;
+esac
+STATE_DIR="$(dirname "$STATE_FILE")"
 LOG_DIR="$STATE_DIR/logs"
 
 section() { echo ""; echo "== $* =="; }
 note()    { echo "  $*"; }
 
 echo "[longtest-status] $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "[longtest-status] campaign_id=$CAMPAIGN_ID  descriptor=$(basename "$CAMPAIGN_YAML")  state=$STATE_BASENAME"
+echo "[longtest-status] campaign_id=$CAMPAIGN_ID  descriptor=$(basename "$CAMPAIGN_YAML")  state=$(basename "$STATE_FILE")"
+
+# A state file written by a different campaign (a shared or mistyped state_file)
+# must not be listed under this campaign's name.
+STATE_OWNER=""
+if [ -f "$STATE_FILE" ]; then
+    STATE_OWNER="$(python3 -c "
+import json, sys
+print(json.load(open(sys.argv[1])).get('campaign_id') or '')" "$STATE_FILE" 2>/dev/null || true)"
+fi
+STATE_FOREIGN=0
+if [ -n "$STATE_OWNER" ] && [ "$STATE_OWNER" != "$CAMPAIGN_ID" ]; then
+    STATE_FOREIGN=1
+fi
 
 # --- operator alert (item 5): surface state/ALERT.json if the campaign left one ---
 ALERT_FILE="$STATE_DIR/ALERT.json"
@@ -96,7 +116,10 @@ fi
 
 # --- per-run status ---
 section "campaign state"
-if [ -f "$STATE_FILE" ]; then
+if [ "$STATE_FOREIGN" = 1 ]; then
+    note "** ERROR: $STATE_FILE belongs to campaign '$STATE_OWNER', not '$CAMPAIGN_ID'."
+    note "** Its runs are NOT shown. Check state_file in $(basename "$CAMPAIGN_YAML")."
+elif [ -f "$STATE_FILE" ]; then
     python3 -c "
 import json
 s = json.load(open('$STATE_FILE'))
@@ -117,7 +140,7 @@ fi
 section "current run"
 RUN_KEY=""
 ATTEMPT=""
-if [ -f "$STATE_FILE" ]; then
+if [ "$STATE_FOREIGN" = 0 ] && [ -f "$STATE_FILE" ]; then
     read -r RUN_KEY ATTEMPT < <(python3 -c "
 import json
 s = json.load(open('$STATE_FILE'))

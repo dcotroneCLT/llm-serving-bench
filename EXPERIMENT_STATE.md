@@ -60,6 +60,26 @@ tests pass, both generator checks clean):
   point. Criteria, selector and step sizing are unchanged.
 - docs/rerun_windows.md step 4 and step 7 updated accordingly, with the tmux
   procedure that works on the box.
+
+An independent review of those two commits (2026-12-17) found six defects, all
+fixed in the follow-up commit (687 tests pass; each new test fails against the
+previous version, and nine mutants of the grid rules are all caught):
+- status: the state file was still looked up in `campaigns/extension/state/` by
+  basename; it is now resolved like campaign.py (descriptor directory +
+  `state_file`), with logs and ALERT.json next to it, and a state file whose
+  `campaign_id` differs from the descriptor's is reported and not listed.
+  Trailing blanks and CRLF in the descriptor no longer change the path.
+- grids: the upward extension now reaches 1.25x the reference ceiling (it used
+  to stop at 3x the grid top); a reference that did not saturate extends up; a
+  reference with no stable point extends down; unknown systems use the
+  calibrate_dow fallback grid; malformed inputs give an error, not a traceback.
+- runbook: the claim that later downward extensions use half-octave steps was
+  false for the grid suggested by calibrate_dow (full octaves, original points
+  dropped); the runbook now says to write that grid by hand.
+Replay on W1 with the July ceilings: the rule selects p09 of both systems
+(extend up) and Triton p16 (extend down), the three cells that needed extra
+sweeps, plus p08 of both systems (extend down, two extra low points, harmless).
+Not yet exercised on the box: first real use is the W2 dry-run.
 The box must `git pull --ff-only` before W2.
 
 ---

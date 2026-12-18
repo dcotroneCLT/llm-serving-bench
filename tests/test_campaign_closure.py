@@ -472,6 +472,78 @@ class LongtestStatusShowsClosure(unittest.TestCase):
                 self.assertIn("ERROR", proc.stderr)
                 self.assertNotIn("old_cell_r01", proc.stdout)
 
+    def _status(self, tmp: Path, descriptor: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(tmp / "scripts" / "longtest_status.sh"), "--campaign-yaml", str(descriptor)],
+            capture_output=True, text=True, timeout=60)
+
+    def test_state_path_is_resolved_like_campaign_py(self):
+        # campaign.py: (descriptor dir / state_file). A descriptor outside
+        # campaigns/extension, or a nested state_file, must not be mapped onto
+        # campaigns/extension/state/<basename>, where another campaign's file
+        # of the same name may live.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            self._tree_with_two_campaigns(tmp)
+            other = tmp / "campaigns" / "other"
+            (other / "state" / "w9").mkdir(parents=True)
+            for rel in ("state/dow_campaign_state.json", "state/w9/dow_campaign_state.json"):
+                (other / "x.yaml").write_text(
+                    f"campaign_id: other_campaign\nstate_file: {rel}\nruns_root: {tmp / 'runs'}\n")
+                proc = self._status(tmp, other / "x.yaml")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("no state file yet", proc.stdout, rel)
+                self.assertNotIn("old_cell_r01", proc.stdout, rel)
+                self.assertNotIn("CLOSED", proc.stdout, rel)
+            (other / "state" / "w9" / "dow_campaign_state.json").write_text(json.dumps({
+                "campaign_id": "other_campaign",
+                "runs": {"nested_cell_r01": {"status": "running", "attempts": 1, "last_rc": None}}}))
+            proc = self._status(tmp, other / "x.yaml")
+            self.assertIn("nested_cell_r01: running", proc.stdout)
+            # Default when state_file is absent: state/campaign_state.json, as in campaign.py.
+            (other / "x.yaml").write_text(f"campaign_id: other_campaign\nruns_root: {tmp / 'runs'}\n")
+            (other / "state" / "campaign_state.json").write_text(json.dumps({
+                "campaign_id": "other_campaign",
+                "runs": {"default_cell_r01": {"status": "completed", "attempts": 1, "last_rc": 0}}}))
+            proc = self._status(tmp, other / "x.yaml")
+            self.assertIn("state=campaign_state.json", proc.stdout)
+            self.assertIn("default_cell_r01: completed", proc.stdout)
+
+    def test_state_of_another_campaign_is_not_listed(self):
+        # A descriptor whose state_file points at a state written by a different
+        # campaign_id (shared or mistyped path): say so, list nothing.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ext = self._tree_with_two_campaigns(tmp)
+            (ext / "wrong.yaml").write_text(
+                "campaign_id: extension_dow_rescoped\n"
+                "state_file: state/dow_campaign_state.json\n"
+                f"runs_root: {tmp / 'runs'}\n")
+            proc = self._status(tmp, ext / "wrong.yaml")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("belongs to campaign 'extension_dow_screening'", proc.stdout)
+            self.assertNotIn("old_cell_r01", proc.stdout)
+            self.assertIn("no run currently marked 'running'", proc.stdout)
+
+    def test_trailing_blanks_and_crlf_do_not_change_the_state_path(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ext = self._tree_with_two_campaigns(tmp)
+            variants = {
+                "blanks.yaml": "campaign_id: extension_dow_rescoped  \n"
+                               "state_file: state/dow_rerun_w1_state.json   \n",
+                "crlf.yaml": "campaign_id: extension_dow_rescoped\r\n"
+                             "state_file: state/dow_rerun_w1_state.json\r\n",
+                "quoted.yaml": "campaign_id: \"extension_dow_rescoped\"\n"
+                               "state_file: 'state/dow_rerun_w1_state.json'  # note\n",
+            }
+            for name, text in variants.items():
+                (ext / name).write_bytes(text.encode())
+                proc = self._status(tmp, ext / name)
+                self.assertEqual(proc.returncode, 0, name)
+                self.assertIn("campaign_id=extension_dow_rescoped  descriptor", proc.stdout, name)
+                self.assertIn("new_cell_r01: completed", proc.stdout, name)
+
 
 if __name__ == "__main__":
     unittest.main()
