@@ -277,16 +277,34 @@ Resolve any soak failure before calibrating the 36 h runs.
 **4. Calibration of window k.**
 
 ```bash
-python3 scripts/calibrate_dow.py --campaign-yaml campaigns/extension/dow_rerun_w<k>.yaml --dry-run
-tmux new -d -s calib_w<k> \
-  'python3 scripts/calibrate_dow.py --campaign-yaml campaigns/extension/dow_rerun_w<k>.yaml'
+python3 scripts/make_window_grids.py --campaign-yaml campaigns/extension/dow_rerun_w<k>.yaml \
+  --reference-dir campaigns/extension/state/calibration --out ~/wosar/ops/calib_w<k>_grids.yaml
+python3 scripts/calibrate_dow.py --campaign-yaml campaigns/extension/dow_rerun_w<k>.yaml \
+  --rate-grids ~/wosar/ops/calib_w<k>_grids.yaml --dry-run
+# then, inside an interactive tmux session (tmux new -s calib_w<k>; conda activate wosar):
+python3 scripts/calibrate_dow.py --campaign-yaml campaigns/extension/dow_rerun_w<k>.yaml \
+  --rate-grids ~/wosar/ops/calib_w<k>_grids.yaml 2>&1 | tee ~/wosar/ops/calib_w<k>.log
 ```
+
+`make_window_grids.py` sets the sweep grids before the sweep, from the July
+calibration of the same cells (W1 lesson, 2026-11-23/25: with the default grids
+three cells needed extra sweeps, about 1.5 days). A cell whose reference
+ceiling is near the top of the default grid gets 2x and 3x the top; a cell
+whose reference ceiling is at the lowest grid point gets half-octave points
+below it. The reference only decides where the grid looks: criteria, selector
+and step sizing are unchanged and every ceiling is measured fresh. Any later
+downward extension also uses half-octave steps.
+
+Start long jobs from an interactive tmux session with the `wosar` environment
+active (detach with Ctrl+b, d). `conda activate` inside a `tmux new -d '...'`
+one-liner fails, and the session dies without a log.
 
 Acceptance:
 
-- the dry-run lists exactly the window's cells, all writing to
-  `state/calibration_rerun/w<k>/`, with a projected duration of 17.0 h (W1, W2)
-  or 13.4 h (W3);
+- the grid table lists every cell of the window, and the dry-run lists exactly
+  the same cells, all writing to `state/calibration_rerun/w<k>/`, with a
+  projected duration of 17.0 h (W1, W2) or 13.4 h (W3) plus the extra grid
+  points;
 - the real run ends with `SUMMARY: N cells -- N ok`;
 - the run ends with `VERDICT: dry-run clean -- 0 MISSING`;
 - there are no engine_failure cells, or each one was re-run with
@@ -336,6 +354,10 @@ python3 analysis/validate_extension_run.py --run-dir <run_dir>    # each complet
 
 Acceptance:
 
+- the first lines of the status name the requested campaign
+  (`campaign_id=extension_dow_rescoped ... state=dow_rerun_w<k>_state.json`);
+  a descriptor that cannot be read is an error (exit 2), never another
+  campaign's state;
 - there is no ALERT;
 - health exits 0 (1 = inspect when convenient, 2 = act now);
 - every completed run passes the full gate (`GATE: PASS`): integrity, container
