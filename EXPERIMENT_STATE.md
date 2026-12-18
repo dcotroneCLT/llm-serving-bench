@@ -4,11 +4,128 @@ Living hand-off document for the WoSAR 2026 n=3 campaign. Updated by hand
 whenever something material changes. Designed so a new chat session (or
 a co-author) can pick up the thread in under five minutes.
 
-Last updated: 2026-11-21 (ET).
+Last updated: 2026-12-06 (ET).
 
 ---
 
-## RESUME HERE (2026-11-22): W1 soak, Triton completed, vLLM aborted by a transient child
+## RESUME HERE (2026-12-17): W1 COMPLETE 14/14, all validated off-box
+
+W1 ran 2026-11-25 17:37 UTC to 2026-12-16 20:07 UTC at 01877d3: 14 runs, all
+completed at the first attempt, no ALERT, zero WARNING/FATAL lines. All 14 are
+on the Mac (`runs/`, tars `w1_first10.tar.gz` and `w1_last4.tar.gz`) and pass
+the full gate there (100% complete ticks, CoV in band, PSS-USS flat).
+Transients tolerated in 9 of 14 runs (ptxas, gcc, cc1).
+
+The "610 MiB VRAM baseline" is settled: launch_cell reads
+nvmlDeviceGetMemoryInfo().used, which includes the driver-reserved memory
+(`nvidia-smi --query-gpu=memory.reserved` = 611 MiB per L40S), while
+`nvidia-smi memory.used` excludes it and shows 0 MiB. Same value in all 14
+runs. Not a co-tenant, not a leftover.
+
+Engine growth, all 14 runs (Theil-Sen on 5-minute medians, hours 1-36;
+review-chat analysis, not the paper pipeline):
+
+| cell | B prompt | C max_tok | Triton MB/h | vLLM MB/h | Triton KB/req | vLLM KB/req |
+|---|---|---|---|---|---|---|
+| p01 | 512 | 64 | 0.01 | (W2) | 0.00 | |
+| p09 | 512 | 64 | 0.91 | 0.91 | 0.04 | 0.04 |
+| p06 | 512 | 1024 | 1.17 | 1.22 | 0.32 | 0.34 |
+| p14 | 512 | 1024 | 2.29 | (W2) | 0.38 | |
+| cp1 | 3256 | 544 | 3.31 | 3.24 | 1.91 | 1.86 |
+| p03 | 6000 | 64 | 3.14 | (W2) | 3.02 | |
+| p11 | 6000 | 64 | 2.62 | 2.65 | 3.05 | 3.04 |
+| p08 | 6000 | 1024 | 2.45 | 2.52 | 3.55 | 3.70 |
+| p16 | 6000 | 1024 | 2.14 | (W2) | 3.55 | |
+
+Five matched pairs (cp1, p06, p08, p09, p11) agree between Triton and vLLM
+standalone within 4%. Orchestration slope at most 0.15 MB/h (Triton) and 0.04
+(vLLM). Per request the engine growth is ordered by tokens processed: about
+3.0 KB at 6000 prompt tokens, plus about 0.3-0.5 KB when the output is 1024
+tokens, 1.9 at the center, near zero at the lightest shape. Effects are to be
+estimated on the full design after W3; the reading of 2026-12-10 below stands.
+
+Next: release the machine; W2 = reboot, snapshot, calibration, dry-run, start
+(no soak), per docs/rerun_windows.md section 5.
+
+Changes made from the review chat on 2026-12-17, at Domenico's request (678
+tests pass, both generator checks clean):
+- `scripts/longtest_status.sh` reads the descriptor with awk (no PyYAML), prints
+  the campaign id and state file it is showing, and exits 2 on a descriptor it
+  cannot read instead of showing the default (CLOSED) campaign. The container
+  section now lists `val_*` (Triton, vLLM) as well as `dyn_*`.
+- `scripts/make_window_grids.py` builds the `--rate-grids` file of a window
+  from the July calibrations in `state/calibration/` before the sweep: 2x and
+  3x the grid top when the reference ceiling is within 75% of the top,
+  half-octave points below the grid when the reference ceiling is at the lowest
+  point. Criteria, selector and step sizing are unchanged.
+- docs/rerun_windows.md step 4 and step 7 updated accordingly, with the tmux
+  procedure that works on the box.
+The box must `git pull --ff-only` before W2.
+
+---
+
+## 2026-12-10: W1 at 10/14, all validated off-box, first look
+
+Correction to the entries below: the box has run W1 at **01877d3**, not
+059eaf6 (every W1 manifest records git_sha 01877d39c905). 01877d3 was pushed
+20 minutes after 059eaf6 and pulled with it; it was reviewed only on
+2026-12-10 (late GPU evidence bound to the post-sample inventory, stepness
+masks sampled identity changes only, `added` list in the audit). Sound; 669
+tests pass.
+
+Status 2026-12-10 22:10 UTC: 10 runs completed at the first attempt, run 11
+(dow_triton_p14) in progress, no ALERT, zero WARNING/FATAL lines in
+`~/wosar/ops/rerun_w1.log`. Expected end 2026-12-16 about 21:30 UTC.
+`longtest_status.sh` run outside the `wosar` env silently shows the CLOSED
+campaign instead of the requested one: fix after the window.
+
+Off-box validation (Mac, `runs/`, tar `w1_first10.tar.gz`): 10/10 GATE PASS,
+100% of ticks complete in every run, CoV within band, PSS-USS flat. Transient
+departures seen and tolerated: ptxas, gcc, cc1 (vLLM p06, p09, p11, cp1;
+Triton cp1, p01), up to 270 MB for one tick. Without 27069e4/059eaf6 these
+runs would have aborted, Triton included. Drops: Triton p06 1391/135928,
+vLLM p06 1116/130871 (about 1%), all other runs 0.
+
+First look (review-chat analysis, Theil-Sen on 5-minute medians, hours 1-36;
+not the paper pipeline). Engine = EngineCore subtree, orch = everything else.
+
+| cell | system | requests | engine MB/h | orch MB/h | engine KB/req |
+|---|---|---|---|---|---|
+| p03 | Triton | 38316 | 3.14 | 0.06 | 3.02 |
+| p11 | Triton | 31642 | 2.62 | 0.08 | 3.05 |
+| p11 | vLLM | 32076 | 2.65 | 0.01 | 3.04 |
+| p08 | Triton | 25400 | 2.45 | 0.15 | 3.55 |
+| cp1 | Triton | 64066 | 3.31 | 0.02 | 1.91 |
+| cp1 | vLLM | 64091 | 3.24 | 0.00 | 1.86 |
+| p06 | Triton | 135928 | 1.17 | 0.05 | 0.32 |
+| p06 | vLLM | 130871 | 1.22 | 0.01 | 0.34 |
+| p09 | vLLM | 929491 | 0.91 | 0.00 | 0.04 |
+| p01 | Triton | 326921 | 0.01 | 0.01 | 0.00 |
+
+Reading, to be confirmed by the full design:
+- Orchestration is flat in both systems (Triton server + python stub at most
+  0.15 MB/h and decaying; vLLM API server 0.00).
+- The engine process grows slowly and linearly (slopes of hours 12-24 and
+  24-36 agree), 35 to 125 MB in 36 h. The three matched pairs agree within 3%
+  between Triton and vLLM standalone, so this growth belongs to the vLLM
+  engine, not to the wrapper.
+- It follows prompt length, not request count: about 3 KB/request at 6000
+  tokens, 1.9 at 3256, 0.0 to 0.3 at 512. Some runs show a late onset or a
+  one-off step (p06, p09) before the linear regime.
+- Against Dynamo (6.3 / 9.4 / 15 KB/request at 512 / 3256 / 6000 tokens): the
+  engine-own growth is near zero at short prompts and about 20% of the Dynamo
+  figure per engine at long prompts. Dynamo runs two engines per request path
+  (prefill, decode). Hypothesis for cp4 (per-process split): the Dynamo
+  load-driven baseline (6.3 KB/request) is orchestration, while part of its
+  prompt-length effect is engine-own.
+- Consequence for the paper: "the inference path does not age" is not exact.
+  The supported statement is: a small engine-own growth common to all three
+  systems, plus a much larger Dynamo-specific component. Decide the wording
+  after W3 and cp4.
+
+---
+
+## 2026-11-22: W1 soak, Triton completed, vLLM aborted by a transient child
 
 Box timeline 2026-11-21 (UTC): old campaign CLOSED 13:33 (evidence in
 `state/closed/dow_campaign_state_20261121T133325Z`); orderly reboot 13:34-13:36
@@ -46,7 +163,126 @@ which fails the soak's 100% criterion for a harmless event; (b) the run-wide
 `pid_create_times` latch aborts a run when the kernel legitimately recycles the
 PID of a transient that exited cleanly. Both closed in 059eaf6 (pushed; 666
 tests pass), which also removes the same run-wide PID map from the validator.
-Reviewed: GO to repeat the soak on both systems with 059eaf6.
+Reviewed: GO to repeat the soak with 059eaf6.
+
+Soak result (2026-11-22, box at 059eaf6), both `SOAK: PASS`, reports in
+`~/wosar/ops/soak_{triton,vllm}.json`:
+- soak_triton_r01 (run at e182976, checked with 059eaf6): 4500/4500 ticks
+  complete, 0 identity events, 0 process-set changes, 3 processes
+  (orchestration 2, engine 1), effective 6.2500 h.
+- soak_vllm_r01 (rerun at 059eaf6, 13:19-19:35 UTC): 4500/4500 ticks complete,
+  0 identity events, one transient departure (`ptxas`, child of EngineCore,
+  seen on one tick 268 s after readyz, 270 MB USS), 3 persistent processes
+  (orchestration 1, engine 1, auxiliary 1), effective 6.2500 h.
+The Triton soak was not repeated: it passed under the stricter rule and the
+new rule only adds tolerance; the first W1 run is Triton and would expose a
+regression within minutes.
+
+W1 calibration (2026-11-23 12:56 UTC to 2026-11-25, box at 059eaf6, dir
+`state/calibration_rerun/w1/`, logs `~/wosar/ops/calib_w1{,b,c}.log`):
+- First pass (default grids, about 12.3 h): 11 ok, 2 did_not_saturate (p09 of
+  both systems, stable up to 12 rps), 1 no_stable_point (Triton p16), 0
+  engine_failure. The 11 ok ceilings match July within 1-2%, except Triton p06
+  (1.252 now, 0.911 in July; vLLM p06 is 1.169, so July was the outlier).
+- p09, grid extended to 24 and 36 rps (`~/wosar/ops/calib_w1_grids.yaml`):
+  vLLM ceiling 23.891 (July 24.019), Triton 23.592 (July 23.868).
+- Triton p16: 0.25 rps failed only on latency_climb in two sweeps (+0.21 with
+  77 samples, +0.42 with 97), with ratio 1.0 and zero drops; 0.5 saturates.
+  A downward extension to 0.125 alone gave ceiling 0.096 (rate 0.082), which
+  would have weakened the burst structure of the heaviest cell. Third sweep on
+  grid [0.125, 0.177, 0.25, 0.5] (`calib_w1_grids_p16.yaml`): 0.177 clean
+  (climb -0.105), 0.25 passed (climb +0.12, 155 samples), ceiling 0.2039
+  (July 0.2045), rate 0.173. So 0.25 passed one sweep in three: the knee of
+  this shape sits at about 0.25 rps. The production rate (0.173) is below
+  0.177, which was cleanly stable. Report this in the paper's calibration note.
+- Rule for W2 and W3: a downward grid extension uses half-octave steps.
+- Final: 14/14 ok, `VERDICT: dry-run clean -- 0 MISSING`. Rates: Triton p03
+  0.299, p01 2.527, p11 0.248, p06 1.064, cp1 0.499, p08 0.198, p14 1.709,
+  p09 7.078, p16 0.173; vLLM p09 7.167, p06 0.993, cp1 0.496, p11 0.248,
+  p08 0.196. Center points agree across systems within 1%.
+
+**W1 STARTED 2026-11-25 17:37 UTC** (tmux `rerun_w1`, log
+`~/wosar/ops/rerun_w1.log`, box at 059eaf6). First run dow_triton_p03_r01:
+readyz OK 17:39:03 (81 s), client from 17:39:04, scope complete on the first
+ticks (3 components, no error, 0 transient), first hardware run of the new
+sampler on Triton. Do not enter the tmux pane.
+
+Calendar: reboot 2026-11-21 13:36 UTC; W1 start about 4.2 days in, against
+1.3 planned (soak repeated, three calibration re-sweeps, idle nights).
+14 runs end about 2026-12-17 00:40 UTC (2026-12-16 19:40 ET), about 11 h past
+the 25-day mark (2026-12-16 13:36 UTC). No room for a 36 h retry inside the window; a
+failed run would be recovered in W3.
+
+**Correction and status (2026-12-06).** The host was rebooted a second time
+by Domenico on 2026-11-25 at about 17:36 UTC, right before W1 started at
+17:37:38 (confirmed by him; `uptime` on 2026-12-06 22:03 UTC reads 11 days
+4:27). So the W1 soak and calibration ran in the boot of 2026-11-21, and the
+14 runs run in the boot of 2026-11-25. The calendar paragraph above counted
+from the first reboot and is superseded: the 25-day mark is **2026-12-20
+17:36 UTC**.
+W1 status at 2026-12-06 22:03 UTC (longtest_status + rerun_w1.log): 7/14
+completed, all at attempt 1, rc=0, no ALERT.json (triton p03, vllm p09,
+triton p01, triton p11, vllm p06, triton p06, triton cp1); dow_vllm_cp1
+running, 15.0 h of 36, 26436/26436 ok, 0 dropped. Each run closes in 36 h
+plus about 1.5 min, cooldown 600 s: projected W1 end 2026-12-16 at about
+20:10 UTC, about 3.9 days before the mark. There IS room for one 36 h retry
+inside the window.
+Not yet checked: that kernel and driver in the W1 run manifests equal those
+in the soak manifests (nothing was meant to change across the second
+reboot). The completed W1 runs exist only on the server; none has been
+copied to the Mac or validated off-box yet.
+
+**W1 first 7 runs copied and validated off-box (2026-12-06, validator
+01877d3).** Tar made on the server at about 22:08 UTC on 2026-12-06 (nice 19,
+ionice idle; exact times not captured) WHILE dow_vllm_cp1 was running at
+about hour 15.2: a page-cache step in that run's system memory metrics at that
+time is this tar, not the workload. Archive 162 MB, sha256 2438bb00...4fef2e4
+on the Mac side. All 7 GATE PASS on the 6 checks (integrity, container_scope,
+gpu, client_features, analysis, ecc): scope complete on 25920/25920 ticks in
+every run, realized CoV within the theory band (|z| <= 1.84), no ECC
+increment. Transient departures recorded, never a scope failure: ptxas in
+Triton (0 to 2 per run), ptxas + gcc + cc1 in vLLM (3 per run). All 7
+manifests: kernel 7.0.0-42, driver 580.159.03.
+
+**First look, Triton/vLLM with whole-container scope (quick script, NOT the
+paper pipeline; one run per cell).** Sen slopes from the validator; shape from
+7 h segment OLS on post-warmup USS.
+
+| Run | prompt / max_tokens | realized rps | engine MB/h | orchestration MB/h | engine KB/req |
+|---|---|---|---|---|---|
+| triton p03 | 6000 / 64 | 0.296 | +3.29 | +0.06 | 3.09 |
+| triton p11 | 6000 / 64 | 0.244 | +2.75 | +0.08 | 3.13 |
+| triton cp1 | 3256 / 544 | 0.494 | +3.47 | +0.02 | 1.95 |
+| triton p06 | 512 / 1024 | 1.049 | +1.22 | +0.05 | 0.32 |
+| triton p01 | 512 / 64 | 2.523 | +0.01 | +0.01 | 0.00 |
+| vllm p06 | 512 / 1024 | 1.010 | +1.28 | +0.005 | 0.35 |
+| vllm p09 | 512 / 64 | 7.172 | +0.96 | +0.002 | 0.04 |
+
+- LOCALIZATION: the growth is in the `EngineCore` process (role engine) in
+  both systems. Orchestration is flat: tritonserver + python backend stub
+  <= 0.08 MB/h, vLLM API server <= 0.005 MB/h. PSS and USS slopes coincide
+  (difference <= 0.008 MB/h), so it is private memory.
+- SHAPE: linear after the first 7 to 8 hours, no saturation in 36 h; last
+  three 7 h segments agree within 3% in every growing run. One-off jumps in
+  the second segment of p06 (both systems) and vllm p09.
+- NOT load-proportional, unlike Dynamo: engine growth per request spans 0 to
+  3.1 KB and follows prompt length (about 3.1 KB at 6000 tokens, 2.0 at 3256,
+  0.3 or less at 512). Triton p01 (short prompt, short output, 327k requests)
+  is flat.
+- Same cell, two systems: p06 gives +1.22 (Triton) and +1.28 MB/h (vLLM),
+  0.32 and 0.35 KB/req.
+- Old vs new scope: the closed campaign's Triton CP slope (+3.41 MB/h, engine
+  only) is reproduced (+3.47); what the old vLLM scope missed is the whole
+  growth (old frontend-only +0.0005 MB/h, EngineCore now about +1 MB/h).
+- Reading, hypothesis only: Dynamo's per-request growth (about 6.3 KB at short
+  prompts, 15 KB at 6000 tokens) has a load-proportional part with no
+  counterpart here (Triton p01 is flat) and a prompt-dependent part that also
+  appears in the bare EngineCore. cp4's per-process split is the test.
+- Consequence for the paper's claim (aging in the orchestration layer, not in
+  the inference path): on Triton and vLLM the growth measured so far IS in the
+  inference engine process. To be discussed before more text is written.
+Caveats: 5 + 2 runs, no replication yet, B partly confounded with rate in
+this subset, autocorrelation ignored, vLLM cp1 still running.
 
 ---
 
